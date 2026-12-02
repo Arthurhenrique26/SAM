@@ -305,6 +305,35 @@ echo "Comunicação\n";
 teste('comunicado para turma: professor só publica em turma em que leciona', function () use ($tProf, $tDirB) {
     status(201, api('POST', '/comunicados', ['titulo' => 'Prova sexta', 'corpo' => 'Estudem.', 'publico' => 'turma', 'turma_id' => 1], $tProf));
 });
+teste('push: aparelho registrado recebe notificação do comunicado (FCM simulado)', function () use ($tAluno, $tProf) {
+    $tokenFcm = str_repeat('fcmTokenDeTeste', 3);
+    status(204, api('POST', '/me/dispositivos', ['token' => $tokenFcm, 'plataforma' => 'android'], $tAluno));
+    status(204, api('POST', '/me/dispositivos', ['token' => $tokenFcm, 'plataforma' => 'android'], $tAluno), 'registro repetido não duplica');
+    eq(1, (int) Db::valor('SELECT COUNT(*) FROM dispositivos'));
+    Fila::processar(500); // esvazia avisos antigos da fila
+    \Sam\Nuvem\Push::$enviados = [];
+    status(201, api('POST', '/comunicados', ['titulo' => 'Aula extra', 'corpo' => 'Sábado.', 'publico' => 'turma', 'turma_id' => 1], $tProf));
+    Fila::processar();
+    eq(['Aula extra'], array_column(\Sam\Nuvem\Push::$enviados, 'titulo'));
+    status(204, api('POST', '/me/dispositivos/remover', ['token' => $tokenFcm], $tAluno));
+    eq(0, (int) Db::valor('SELECT COUNT(*) FROM dispositivos'));
+});
+teste('cabeçalhos de segurança e sem cache em resposta autenticada', function () use ($tAluno) {
+    global $app;
+    $r = $app->handle(new Request('GET', '/api/v1/me', [], [], ['authorization' => "Bearer {$tAluno}"]));
+    eq('no-store', $r->headers['Cache-Control'] ?? null);
+    eq(true, str_contains($r->headers['Content-Security-Policy'] ?? '', "default-src 'none'"));
+});
+teste('X-Forwarded-For forjado é ignorado sem TRUSTED_PROXY_HOPS', function () {
+    $_SERVER['REMOTE_ADDR'] = '203.0.113.9';
+    $_SERVER['HTTP_X_FORWARDED_FOR'] = '1.2.3.4';
+    $_SERVER['REQUEST_METHOD'] = 'GET';
+    $_SERVER['REQUEST_URI'] = '/api/v1/saude';
+    eq('203.0.113.9', Request::fromGlobals()->ip);
+    Sam\Core\Env::definir('TRUSTED_PROXY_HOPS', '1');
+    eq('1.2.3.4', Request::fromGlobals()->ip);
+    Sam\Core\Env::definir('TRUSTED_PROXY_HOPS', '0');
+});
 teste('chat: aluno conversa com professor da turma, mensagens em ordem', function () use ($tAluno, $tProf) {
     $profId = (int) Db::valor("SELECT id FROM usuarios WHERE email = 'professor@demo.local'");
     $c = status(201, api('POST', '/conversas', ['usuario_id' => $profId], $tAluno));
@@ -317,6 +346,64 @@ teste('painel responde para cada papel', function () use ($tAluno, $tResp, $tPro
     foreach ([$tAluno, $tResp, $tProf, $tDiretor] as $t) {
         status(200, api('GET', '/painel', [], $t));
     }
+});
+
+echo "Correções da auditoria de segurança\n";
+teste('outra escola não vincula conta existente sem aceite nem vê os dados dela', function () use (&$tDirB) {
+    $u = status(201, api('POST', '/usuarios', ['nome' => 'Qualquer', 'email' => 'professor@demo.local', 'papel' => 'professor'], $tDirB));
+    eq(true, $u['aguardando_aceite'] ?? false);
+    eq(null, $u['nome'], 'nome real não vaza');
+    eq('convidado', Db::valor("SELECT v.status FROM vinculos v JOIN usuarios u ON u.id = v.usuario_id WHERE u.email = 'professor@demo.local' AND v.escola_id = 2"));
+    // login do professor continua indo direto para a escola dele (o vínculo pendente não conta)
+    eq(1, login('professor@demo.local') !== '' ? 1 : 0);
+    status(422, api('PATCH', "/usuarios/{$u['id']}", ['nome' => 'Nome Trocado', 'email' => 'atacante@x.local'], $tDirB));
+    eq('Paulo Professor', Db::valor("SELECT nome FROM usuarios WHERE email = 'professor@demo.local'"));
+    status(404, api('GET', "/usuarios/{$u['id']}/foto", [], $tDirB));
+    // aceite pelo link do e-mail: conta existente não troca a senha
+    $token = tokenDoEmail('professor@demo.local');
+    eq(true, status(200, api('GET', "/convites/{$token}"))['conta_existente']);
+    status(201, api('POST', "/convites/{$token}/aceitar", []));
+    login('professor@demo.local', 'Senha@123', 'escola-b');
+});
+teste('convite de uma escola não apaga o convite pendente de outra', function () use ($tDiretor, &$tDirB) {
+    status(201, api('POST', '/usuarios', ['nome' => 'Nova Pessoa', 'email' => 'nova@x.local', 'papel' => 'secretaria'], $tDirB));
+    status(201, api('POST', '/usuarios', ['nome' => 'Nova Pessoa', 'email' => 'nova@x.local', 'papel' => 'secretaria'], $tDiretor));
+    eq(2, (int) Db::valor("SELECT COUNT(*) FROM tokens t JOIN usuarios u ON u.id = t.usuario_id WHERE u.email = 'nova@x.local' AND t.tipo = 'convite' AND t.usado_em IS NULL"));
+});
+teste('regras de avaliação congelam depois de lançadas notas (422 regras_congeladas)', function () use ($tDiretor) {
+    [$s, $j] = api('PATCH', '/anos-letivos/1', ['nota_maxima' => 100], $tDiretor);
+    eq(422, $s);
+    eq('regras_congeladas', $j['erro']['codigo']);
+    status(200, api('PATCH', '/anos-letivos/1', ['descricao' => 'Ano letivo regular'], $tDiretor), 'outros campos continuam editáveis');
+});
+teste('e-mails enviados não ficam guardados na fila (links de convite/senha)', function () {
+    Fila::processar(500);
+    eq(0, (int) Db::valor("SELECT COUNT(*) FROM jobs WHERE concluido_em IS NOT NULL AND JSON_EXTRACT(payload, '$.texto') IS NOT NULL"));
+});
+teste('força bruta distribuída: conta bloqueia após 20 falhas vindas de IPs diferentes', function () {
+    global $ipSeq;
+    for ($i = 0; $i < 20; $i++) {
+        $ipSeq++;
+        api('POST', '/auth/login', ['email' => 'secretaria@demo.local', 'senha' => 'chute' . $i]);
+    }
+    $ipSeq++;
+    status(429, api('POST', '/auth/login', ['email' => 'secretaria@demo.local', 'senha' => 'Senha@123']));
+    Db::executar('DELETE FROM rate_limits');
+    $ipSeq = 0;
+});
+teste('conta desativada responde igual a senha errada', function () {
+    Db::executar("UPDATE usuarios SET ativo = 0 WHERE email = 'coordenador@demo.local'");
+    [$s, $j] = api('POST', '/auth/login', ['email' => 'coordenador@demo.local', 'senha' => 'Senha@123']);
+    Db::executar("UPDATE usuarios SET ativo = 1 WHERE email = 'coordenador@demo.local'");
+    eq(401, $s);
+    eq('E-mail ou senha incorretos.', $j['erro']['mensagem']);
+});
+teste('filtro com array na URL não gera erro 500', function () use ($tDiretor) {
+    status(200, api('GET', '/usuarios', [], $tDiretor, ['papel' => ['x'], 'busca' => ['y']]));
+});
+teste('professor não cita aluno de outra turma em chamado de suporte', function () use ($tProf2, $tDiretor) {
+    $outro = status(201, api('POST', '/alunos', ['nome' => 'Aluno Sem Turma', 'data_nascimento' => '2010-01-01'], $tDiretor));
+    status(403, api('POST', '/solicitacoes', ['tipo' => 'suporte', 'assunto' => 'x', 'aluno_id' => $outro['id']], $tProf2));
 });
 
 echo "Encerramento do ano\n";

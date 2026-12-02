@@ -1,0 +1,15 @@
+.git
+.gitignore
+.vscode
+.env
+.env.*
+!.env.example
+vendor
+storage/app/*
+storage/logs/*
+tests
+docs
+backend
+docker-compose.yml
+firebase.json
+*.md

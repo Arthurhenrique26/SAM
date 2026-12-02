@@ -63,8 +63,10 @@ final class Acesso
             Papel::ALUNO => (int) (Db::table('alunos')->where('usuario_id', Context::usuarioId())->first()['id'] ?? 0) === $alunoId,
             Papel::RESPONSAVEL => in_array($alunoId, self::filhosIds(), true),
             Papel::PROFESSOR => (bool) Db::valor(
-                "SELECT 1 FROM matriculas m JOIN ofertas o ON o.turma_id = m.turma_id
-                  WHERE m.escola_id = ? AND m.aluno_id = ? AND o.professor_id = ? LIMIT 1",
+                // Só alunos atuais da turma (ou do ano encerrado há pouco, para fechamento e documentos).
+                "SELECT 1 FROM matriculas m JOIN ofertas o ON o.turma_id = m.turma_id JOIN anos_letivos al ON al.id = m.ano_letivo_id
+                  WHERE m.escola_id = ? AND m.aluno_id = ? AND o.professor_id = ?
+                    AND (m.status = 'ativa' OR (m.status = 'concluida' AND al.encerrado_em >= NOW() - INTERVAL 180 DAY)) LIMIT 1",
                 [Context::escolaId(), $alunoId, Context::usuarioId()]
             ),
             default => false,

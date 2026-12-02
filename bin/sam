@@ -227,7 +227,12 @@ function worker(bool $umaVez): void
 {
     conectar();
     echo "Worker iniciado" . ($umaVez ? ' (uma passada)' : '') . ".\n";
+    $ultimaFaxina = 0;
     do {
+        if (time() - $ultimaFaxina > 3600) {
+            Fila::manutencao();
+            $ultimaFaxina = time();
+        }
         $n = Fila::processar();
         if ($n) {
             echo date('H:i:s') . " {$n} tarefa(s) processada(s)\n";
@@ -271,7 +276,7 @@ function seed(): void
             'slug' => 'demo', 'nome' => 'Escola Demonstração', 'cnpj' => '11222333000181',
             'email' => 'secretaria@demo.local', 'cidade' => 'São Paulo', 'uf' => 'SP', 'endereco' => 'Rua das Flores, 100',
         ]);
-        $vinculo = fn (int $uid, string $papel) => Db::inserir('vinculos', ['escola_id' => $e, 'usuario_id' => $uid, 'papel' => $papel, 'status' => 'ativo']);
+        $vinculo = fn (int $uid, string $papel) => Db::inserir('vinculos', ['escola_id' => $e, 'usuario_id' => $uid, 'papel' => $papel, 'status' => 'ativo', 'aceito_em' => $agora]);
 
         $equipe = [];
         foreach ([['Diana Diretora', 'diretor'], ['Carlos Coordenador', 'coordenador'], ['Sara Secretária', 'secretaria'],

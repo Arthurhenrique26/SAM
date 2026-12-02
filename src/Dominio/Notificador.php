@@ -33,6 +33,17 @@ final class Notificador
             );
         }
 
+        if (\Sam\Nuvem\Push::ativo()) {
+            foreach (array_chunk($usuarioIds, 500) as $lote) {
+                Fila::enfileirar('push', [
+                    'usuarios' => $lote,
+                    'titulo' => $titulo,
+                    'corpo' => $mensagem,
+                    'dados' => ['tipo' => $tipo, 'referencia_tipo' => $refTipo, 'referencia_id' => $refId, 'escola_id' => Context::escolaId()],
+                ]);
+            }
+        }
+
         if ($email) {
             $destinatarios = Db::select(
                 'SELECT email, nome, preferencias FROM usuarios WHERE ativo = 1 AND senha_hash IS NOT NULL AND id IN (' . Db::marcadores($usuarioIds) . ')',

@@ -1,0 +1,5 @@
+# Arquivos sempre com LF (rodam em container Linux)
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.pdf binary

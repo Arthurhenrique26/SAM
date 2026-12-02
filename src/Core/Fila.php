@@ -47,13 +47,14 @@ final class Fila
             $job = Db::first('SELECT * FROM jobs WHERE reserva = ?', [$reserva]);
             try {
                 self::executar($job['tipo'], json_decode($job['payload'], true) ?? []);
-                Db::executar('UPDATE jobs SET concluido_em = ? WHERE id = ?', [Db::agora(), $job['id']]);
+                // O conteúdo (e-mails com links de convite/senha) não fica guardado depois de enviado.
+                Db::executar("UPDATE jobs SET concluido_em = ?, payload = JSON_OBJECT('redigido', TRUE) WHERE id = ?", [Db::agora(), $job['id']]);
                 $concluidas++;
             } catch (\Throwable $e) {
                 Log::excecao($e);
                 $tentativas = (int) $job['tentativas'] + 1;
                 if ($tentativas >= self::MAX_TENTATIVAS) {
-                    Db::executar('UPDATE jobs SET tentativas = ?, erro = ?, falhou_em = ? WHERE id = ?', [$tentativas, mb_substr($e->getMessage(), 0, 1000), Db::agora(), $job['id']]);
+                    Db::executar("UPDATE jobs SET tentativas = ?, erro = ?, falhou_em = ?, payload = JSON_OBJECT('redigido', TRUE) WHERE id = ?", [$tentativas, mb_substr($e->getMessage(), 0, 1000), Db::agora(), $job['id']]);
                 } else {
                     Db::executar(
                         'UPDATE jobs SET tentativas = ?, erro = ?, reservado_em = NULL, reserva = NULL, disponivel_em = ? WHERE id = ?',
@@ -65,10 +66,23 @@ final class Fila
         return $concluidas;
     }
 
+    /**
+     * Faxina periódica (chamada pelo worker): tarefas antigas, tokens vencidos
+     * e contadores de tentativas expirados não ficam acumulando no banco.
+     */
+    public static function manutencao(): void
+    {
+        $agora = Db::agora();
+        Db::executar('DELETE FROM jobs WHERE (concluido_em IS NOT NULL OR falhou_em IS NOT NULL) AND created_at < ? LIMIT 5000', [date('Y-m-d H:i:s', strtotime('-14 days'))]);
+        Db::executar('DELETE FROM tokens WHERE expira_em < ? LIMIT 5000', [date('Y-m-d H:i:s', strtotime('-1 day'))]);
+        Db::executar('DELETE FROM rate_limits WHERE expira_em < ? LIMIT 5000', [$agora]);
+    }
+
     private static function executar(string $tipo, array $payload): void
     {
         match ($tipo) {
             'email' => Mailer::enviar($payload['para'], $payload['assunto'], $payload['texto']),
+            'push' => \Sam\Nuvem\Push::enviar($payload['usuarios'], $payload['titulo'], $payload['corpo'] ?? null, $payload['dados'] ?? []),
             default => throw new \RuntimeException("Tipo de tarefa desconhecido: {$tipo}"),
         };
     }

@@ -4,11 +4,16 @@ declare(strict_types=1);
 
 namespace Sam\Core;
 
+use Sam\Nuvem\Gcs;
+
 /**
  * Armazenamento de arquivos fora da pasta pública (storage/app), separado por
  * escola. O tipo é conferido pelo conteúdo (finfo), não pela extensão; o nome
  * em disco é gerado pelo servidor. O download passa sempre por um endpoint
- * que checa permissão. Para produção, troque por S3/MinIO com URL assinada.
+ * que checa permissão.
+ *
+ * STORAGE_DRIVER=local (disco, desenvolvimento) | gcs (Cloud Storage / Firebase
+ * Storage, produção: o container do Cloud Run não tem disco persistente).
  */
 final class Storage
 {
@@ -83,13 +88,7 @@ final class Storage
         $contexto = preg_replace('/[^a-z0-9_]/', '', strtolower($contexto)) ?: 'geral';
         $extensao ??= self::DOCUMENTOS[$mime] ?? 'bin';
         $relativo = sprintf('%d/%s/%s/%s.%s', $escola, $contexto, date('Y/m'), bin2hex(random_bytes(16)), $extensao);
-        $absoluto = self::$raiz . '/' . $relativo;
-        if (!is_dir(dirname($absoluto)) && !mkdir(dirname($absoluto), 0750, true) && !is_dir(dirname($absoluto))) {
-            throw new \RuntimeException('Não foi possível criar o diretório de armazenamento.');
-        }
-        if (file_put_contents($absoluto, $conteudo, LOCK_EX) === false) {
-            throw new \RuntimeException('Não foi possível gravar o arquivo.');
-        }
+        self::gravar($relativo, $conteudo, $mime);
 
         $uuid = self::uuid();
         $id = Db::table('arquivos')->insert([
@@ -117,6 +116,10 @@ final class Storage
 
     public static function respostaDe(array $arquivo, bool $inline = false): Response
     {
+        if (self::gcs()) {
+            $conteudo = Gcs::ler($arquivo['caminho']) ?? throw HttpException::naoEncontrado('Arquivo não encontrado no armazenamento.');
+            return Response::conteudo($conteudo, $arquivo['nome_original'], $arquivo['mime'], $inline);
+        }
         $caminho = self::$raiz . '/' . $arquivo['caminho'];
         if (!is_file($caminho)) {
             throw HttpException::naoEncontrado('Arquivo não encontrado no armazenamento.');
@@ -134,7 +137,7 @@ final class Storage
             return;
         }
         Db::table('arquivos')->where('id', $arquivoId)->delete();
-        @unlink(self::$raiz . '/' . $arquivo['caminho']);
+        self::gcs() ? Gcs::remover($arquivo['caminho']) : @unlink(self::$raiz . '/' . $arquivo['caminho']);
     }
 
     /** Dados públicos do arquivo para a API (sem caminho em disco). */
@@ -145,6 +148,26 @@ final class Storage
         }
         $a = Db::table('arquivos')->select('id', 'nome_original', 'mime', 'tamanho')->find($arquivoId);
         return $a ? ['nome' => $a['nome_original'], 'mime' => $a['mime'], 'tamanho' => (int) $a['tamanho']] : null;
+    }
+
+    private static function gcs(): bool
+    {
+        return !Env::testes() && Env::get('STORAGE_DRIVER', 'local') === 'gcs';
+    }
+
+    private static function gravar(string $relativo, string $conteudo, string $mime): void
+    {
+        if (self::gcs()) {
+            Gcs::gravar($relativo, $conteudo, $mime);
+            return;
+        }
+        $absoluto = self::$raiz . '/' . $relativo;
+        if (!is_dir(dirname($absoluto)) && !mkdir(dirname($absoluto), 0750, true) && !is_dir(dirname($absoluto))) {
+            throw new \RuntimeException('Não foi possível criar o diretório de armazenamento.');
+        }
+        if (file_put_contents($absoluto, $conteudo, LOCK_EX) === false) {
+            throw new \RuntimeException('Não foi possível gravar o arquivo.');
+        }
     }
 
     private static function uuid(): string

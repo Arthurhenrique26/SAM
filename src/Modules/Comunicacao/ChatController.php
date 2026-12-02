@@ -191,10 +191,34 @@ final class ChatController
         return Response::criado(['id' => $id, 'tipo' => 'grupo', 'participantes' => count($membros)]);
     }
 
+    /**
+     * Participante E ainda autorizado: quem saiu da turma (transferência,
+     * troca de professor) perde o grupo, e conversas diretas respeitam as
+     * regras de contato atuais, não as da época em que foram criadas.
+     */
     private function exigirParticipante(int $conversaId): array
     {
-        return Db::table('conversa_participantes')->where('conversa_id', $conversaId)->where('usuario_id', Context::usuarioId())->first()
+        $participante = Db::table('conversa_participantes')->where('conversa_id', $conversaId)->where('usuario_id', Context::usuarioId())->first()
             ?? throw HttpException::naoEncontrado('Conversa não encontrada.');
+        if (Context::e(...Papel::EQUIPE)) {
+            return $participante;
+        }
+        $conversa = Db::table('conversas')->findOrFail($conversaId, 'Conversa não encontrada.');
+        if ($conversa['tipo'] === 'direta') {
+            $outro = (int) Db::valor('SELECT usuario_id FROM conversa_participantes WHERE conversa_id = ? AND usuario_id <> ? LIMIT 1', [$conversaId, Context::usuarioId()]);
+            $permitido = $outro && in_array($outro, $this->contatosPermitidos(), true);
+        } else {
+            $permitido = $conversa['turma_id'] === null
+                || (int) $conversa['criado_por'] === Context::usuarioId()
+                || in_array((int) $conversa['turma_id'], Acesso::turmasVisiveis(), true);
+        }
+        if (!$permitido) {
+            if ($conversa['tipo'] === 'grupo') {
+                Db::table('conversa_participantes')->where('id', $participante['id'])->delete();
+            }
+            throw HttpException::naoEncontrado('Conversa não encontrada.');
+        }
+        return $participante;
     }
 
     /** IDs de usuários com quem o usuário logado pode conversar. */

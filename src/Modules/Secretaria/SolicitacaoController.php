@@ -233,6 +233,9 @@ final class SolicitacaoController
         if (Context::e(Papel::RESPONSAVEL) && !in_array($alunoId, Acesso::filhosIds(), true)) {
             throw HttpException::proibido('Você não é responsável por este aluno.');
         }
+        if (Context::e(Papel::PROFESSOR) && !Acesso::podeVerAluno($alunoId)) {
+            throw HttpException::proibido('Você só pode citar alunos das suas turmas.');
+        }
         Acesso::exigirNaEscola('alunos', $alunoId, 'aluno_id');
         return $alunoId;
     }

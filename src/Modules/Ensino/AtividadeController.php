@@ -242,11 +242,18 @@ final class AtividadeController
         $atividade = Db::table('atividades')->find((int) $entrega['atividade_id']);
         Acesso::ofertaParaEscrita((int) $atividade['oferta_id']);
         $d = Validator::validar($req->all(), [
-            'nota' => 'nullable|numeric|min:0',
+            'nota' => 'nullable|numeric|min:0|max:1000',
             'feedback' => 'nullable|string|max:10000',
         ]);
-        if (isset($d['nota']) && $atividade['nota_maxima'] !== null && $d['nota'] > (float) $atividade['nota_maxima']) {
-            throw HttpException::invalido(['nota' => ["A nota máxima desta atividade é {$atividade['nota_maxima']}."]]);
+        // Sem nota máxima própria, vale a da avaliação ligada ou a do ano letivo.
+        $maxima = $atividade['nota_maxima'] ?? Db::valor(
+            'SELECT COALESCE(av.nota_maxima, al.nota_maxima) FROM ofertas o JOIN turmas t ON t.id = o.turma_id
+               JOIN anos_letivos al ON al.id = t.ano_letivo_id LEFT JOIN avaliacoes av ON av.id = ?
+              WHERE o.escola_id = ? AND o.id = ?',
+            [$atividade['avaliacao_id'], Context::escolaId(), $atividade['oferta_id']]
+        );
+        if (isset($d['nota']) && $maxima !== null && $d['nota'] > (float) $maxima) {
+            throw HttpException::invalido(['nota' => ["A nota máxima desta atividade é {$maxima}."]]);
         }
 
         Db::transacao(function () use ($d, $entrega, $atividade) {

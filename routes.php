@@ -20,6 +20,7 @@ use Sam\Modules\Ensino\AtividadeController;
 use Sam\Modules\Ensino\MaterialController;
 use Sam\Modules\Escola\AuditoriaController;
 use Sam\Modules\Escola\EscolaController;
+use Sam\Modules\Me\DispositivoController;
 use Sam\Modules\Me\MeController;
 use Sam\Modules\Painel\PainelController;
 use Sam\Modules\Painel\RelatorioController;
@@ -65,6 +66,8 @@ return function (Router $r): void {
             $r->patch('/me', [MeController::class, 'atualizar']);
             $r->put('/me/senha', [MeController::class, 'trocarSenha']);
             $r->get('/me/escolas', [MeController::class, 'escolas']);
+            $r->post('/me/dispositivos', [DispositivoController::class, 'registrar']);
+            $r->post('/me/dispositivos/remover', [DispositivoController::class, 'remover']);
 
             // Plataforma (superadmin): onboarding e gestão de escolas
             $r->grupo('/plataforma', ['superadmin'], function (Router $r) {

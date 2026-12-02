@@ -16,8 +16,10 @@ final class Pessoas
 {
     /**
      * Cria (ou reaproveita, pelo e-mail) a conta e o vínculo com a escola atual.
-     * Conta nova recebe convite por e-mail para criar a senha. Quem já tem conta
-     * em outra escola recebe só um aviso, e o vínculo já nasce ativo.
+     * O vínculo SEMPRE nasce "convidado" e só vira ativo quando a pessoa aceita
+     * pelo link do e-mail: uma escola não consegue vincular (nem ver os dados de)
+     * quem já tem conta na plataforma sem o consentimento dela. A resposta é a
+     * mesma exista a conta ou não (não revela quem está cadastrado).
      */
     public static function vincularUsuario(array $dados, string $papel): int
     {
@@ -42,20 +44,28 @@ final class Pessoas
             $usuario = Db::first('SELECT * FROM usuarios WHERE id = ?', [$id]);
         }
 
-        $jaTemSenha = $usuario['senha_hash'] !== null;
         Db::table('vinculos')->insert([
             'usuario_id' => $usuario['id'],
             'papel' => $papel,
-            'status' => $jaTemSenha ? 'ativo' : 'convidado',
+            'status' => 'convidado',
             'created_at' => Db::agora(),
         ]);
-
-        if ($jaTemSenha) {
-            Fila::email($usuario['email'], "Você agora tem acesso a {$escola['nome']}", "Olá, {$usuario['nome']}!\n\nSua conta foi vinculada a {$escola['nome']} como {$papel}. Use seu e-mail e senha de sempre para entrar e escolha a escola.");
-        } else {
-            TokensUnicos::enviarConvite($usuario, $escola, $papel);
-        }
+        TokensUnicos::enviarConvite($usuario, $escola, $papel);
         return (int) $usuario['id'];
+    }
+
+    /**
+     * A conta "pertence" só a esta escola: nunca foi acessada e não tem vínculo
+     * com outra escola. Só nesse caso a escola pode editar dados globais da
+     * pessoa (nome, e-mail, telefone) ou ver os dados pessoais dela antes do aceite.
+     */
+    public static function contaExclusiva(int $usuarioId): bool
+    {
+        $u = Db::first('SELECT senha_hash FROM usuarios WHERE id = ?', [$usuarioId]);
+        if (!$u || $u['senha_hash'] !== null) {
+            return false;
+        }
+        return !Db::valor('SELECT 1 FROM vinculos WHERE usuario_id = ? AND escola_id <> ? LIMIT 1', [$usuarioId, Context::escolaId()]);
     }
 
     /** RM automático: ano + sequência de 5 dígitos, único por escola. */

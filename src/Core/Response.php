@@ -63,6 +63,18 @@ final class Response
         ], '', $caminho);
     }
 
+    /** Download de conteúdo em memória (ex.: arquivo lido do Cloud Storage). */
+    public static function conteudo(string $conteudo, string $nome, string $mime, bool $inline = false): self
+    {
+        $nomeSeguro = preg_replace('/[^\w.\- ]+/u', '_', $nome) ?: 'arquivo';
+        return new self(200, [
+            'Content-Type' => $mime,
+            'Content-Length' => (string) strlen($conteudo),
+            'Content-Disposition' => ($inline ? 'inline' : 'attachment') . '; filename="' . $nomeSeguro . '"',
+            'Cache-Control' => 'private, no-store',
+        ], $conteudo);
+    }
+
     public function comStatus(int $status): self
     {
         $this->status = $status;

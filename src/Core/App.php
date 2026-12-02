@@ -107,12 +107,24 @@ final class App
     {
         $resp->comHeader('X-Content-Type-Options', 'nosniff')
             ->comHeader('X-Frame-Options', 'DENY')
-            ->comHeader('Referrer-Policy', 'no-referrer');
+            ->comHeader('Referrer-Policy', 'no-referrer')
+            // API não serve HTML: nenhum script/estilo/frame, mesmo que um arquivo seja aberto no navegador.
+            ->comHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; sandbox")
+            ->comHeader('Cross-Origin-Opener-Policy', 'same-origin')
+            ->comHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+        if (!isset($resp->headers['Cache-Control'])) {
+            // Respostas autenticadas nunca podem ficar em cache de CDN/proxy (Firebase Hosting).
+            $resp->comHeader('Cache-Control', 'no-store');
+        }
+        if (Env::producao()) {
+            $resp->comHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains');
+        }
 
         $origem = $req->header('origin');
         if ($origem) {
             $permitidas = array_map('trim', explode(',', (string) Env::get('CORS_ORIGINS', '')));
-            if (in_array('*', $permitidas, true) || in_array($origem, $permitidas, true)) {
+            $curinga = in_array('*', $permitidas, true) && !Env::producao();
+            if ($curinga || in_array($origem, $permitidas, true)) {
                 $resp->comHeader('Access-Control-Allow-Origin', $origem)
                     ->comHeader('Vary', 'Origin')
                     ->comHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')

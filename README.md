@@ -17,6 +17,17 @@ php -S localhost:8000 -t public public/index.php
 - Para criar um **superadmin**: `php bin/sam superadmin:create --email=voce@exemplo.com --nome="Seu Nome"`.
 - Para **ver todas as rotas**: `php bin/sam routes`.
 
+### Docker (igual à produção, MySQL 8)
+
+```bash
+export APP_KEY=$(grep ^APP_KEY= .env | cut -d= -f2-)
+docker compose up -d --build
+docker compose run --rm api php bin/sam migrate
+docker compose run --rm api php bin/sam seed
+```
+
+Deploy no Google Cloud (Cloud Run, Cloud SQL, Cloud Storage, FCM e Firebase Hosting): [docs/deploy-gcp.md](docs/deploy-gcp.md). Próximas fases do produto: [docs/roadmap.md](docs/roadmap.md).
+
 ### Testes
 
 ```bash
@@ -65,6 +76,11 @@ storage/                arquivos enviados e logs (fora da pasta pública)
   - o CPF é gravado cifrado (AES-256-GCM), com um índice HMAC para busca;
   - as respostas mostram o CPF mascarado;
   - a validação pública de documento expõe só o primeiro nome e as iniciais.
+- **Contas são globais e só a própria pessoa edita seus dados:** escolas só vinculam alguém por convite aceito, e convites são isolados por escola.
+- **Limites de tentativas e de uso:**
+  - login: por IP + e-mail, por conta (contra ataque distribuído) e por IP;
+  - escritas e uploads: por usuário.
+- **Produção falha fechada:** a API não sobe com debug, CORS `*`, chave inválida ou e-mail em log. Todas as respostas levam HSTS, CSP e `Cache-Control: no-store`.
 - **Uploads:** o tipo é conferido pelo conteúdo (finfo, lista permitida), os arquivos ficam fora de `public/` e o download só ocorre por rota com permissão.
 
 ### Formato das respostas
@@ -80,7 +96,7 @@ storage/                arquivos enviados e logs (fora da pasta pública)
 
 ## Banco de dados
 
-O banco tem **36 tabelas, 6 visões e 22 gatilhos**. A regra é: o que pode ser calculado não é gravado.
+O banco tem **37 tabelas, 6 visões e 23 gatilhos**. A regra é: o que pode ser calculado não é gravado.
 
 ### Visões (cálculos que antes eram gravados ou refeitos em cada tela)
 

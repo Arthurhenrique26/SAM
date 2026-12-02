@@ -18,8 +18,11 @@ final class TokensUnicos
 
     public static function criar(int $usuarioId, ?int $escolaId, string $tipo, int $validadeHoras): string
     {
-        // Um token ativo por tipo: o anterior deixa de valer.
-        Db::executar('DELETE FROM tokens WHERE usuario_id = ? AND tipo = ? AND usado_em IS NULL', [$usuarioId, $tipo]);
+        // Um token ativo por tipo (convite: por escola). Uma escola não invalida o convite de outra.
+        Db::executar(
+            'DELETE FROM tokens WHERE usuario_id = ? AND tipo = ? AND usado_em IS NULL AND escola_id <=> ?',
+            [$usuarioId, $tipo, $tipo === self::CONVITE ? $escolaId : null]
+        );
         $token = Crypto::token(32);
         Db::inserir('tokens', [
             'usuario_id' => $usuarioId,

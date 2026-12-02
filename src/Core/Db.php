@@ -18,7 +18,7 @@ final class Db
 {
     /** Tabelas da plataforma, sem coluna escola_id (ou com escola_id opcional). */
     public const GLOBAIS = [
-        'escolas', 'usuarios', 'tokens', 'rate_limits', 'jobs', 'migrations',
+        'escolas', 'usuarios', 'tokens', 'rate_limits', 'jobs', 'migrations', 'dispositivos',
     ];
 
     private static ?PDO $pdo = null;
@@ -26,12 +26,11 @@ final class Db
     public static function pdo(): PDO
     {
         if (self::$pdo === null) {
-            $dsn = sprintf(
-                'mysql:host=%s;port=%s;dbname=%s;charset=utf8mb4',
-                Env::get('DB_HOST', '127.0.0.1'),
-                Env::get('DB_PORT', '3306'),
-                Env::exigir('DB_DATABASE'),
-            );
+            // DB_SOCKET: Cloud SQL no Cloud Run (/cloudsql/PROJETO:REGIAO:INSTANCIA).
+            $socket = (string) Env::get('DB_SOCKET', '');
+            $dsn = $socket !== ''
+                ? sprintf('mysql:unix_socket=%s;dbname=%s;charset=utf8mb4', $socket, Env::exigir('DB_DATABASE'))
+                : sprintf('mysql:host=%s;port=%s;dbname=%s;charset=utf8mb4', Env::get('DB_HOST', '127.0.0.1'), Env::get('DB_PORT', '3306'), Env::exigir('DB_DATABASE'));
             self::$pdo = new PDO($dsn, (string) Env::get('DB_USERNAME', 'root'), (string) Env::get('DB_PASSWORD', ''), [
                 PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
                 PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,

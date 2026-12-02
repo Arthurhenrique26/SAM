@@ -29,11 +29,14 @@ final class RateLimiter
         );
     }
 
-    /** Verifica e já conta a tentativa (para ações como "esqueci a senha"). */
+    /**
+     * Conta a tentativa e só então confere o limite. Atômico: requisições
+     * paralelas não passam do máximo (o upsert serializa na linha).
+     */
     public static function tentar(string $chave, int $maximo, int $janela): void
     {
-        self::verificar($chave, $maximo);
         self::registrar($chave, $janela);
+        self::verificar($chave, $maximo + 1);
     }
 
     public static function limpar(string $chave): void

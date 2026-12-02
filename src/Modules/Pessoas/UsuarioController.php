@@ -107,12 +107,10 @@ final class UsuarioController
         }
         unset($d['papel']);
 
-        if (isset($d['email'])) {
-            // E-mail é o login. Só pode ser corrigido antes do primeiro acesso.
-            $temSenha = Db::valor('SELECT senha_hash IS NOT NULL FROM usuarios WHERE id = ?', [$vinculo['usuario_id']]);
-            if ((int) $temSenha) {
-                throw HttpException::regra('O e-mail de quem já acessou o sistema só pode ser alterado pelo próprio usuário com o suporte.');
-            }
+        // Nome, telefone e e-mail são da PESSOA (valem em todas as escolas dela).
+        // A escola só corrige enquanto a conta é exclusiva dela e nunca foi acessada.
+        if ($d && !Pessoas::contaExclusiva((int) $vinculo['usuario_id'])) {
+            throw HttpException::regra('Os dados pessoais desta conta são mantidos pelo próprio usuário (em Meu perfil).', 'dados_do_usuario');
         }
         if ($d) {
             $antes = Db::first('SELECT nome, telefone, email FROM usuarios WHERE id = ?', [$vinculo['usuario_id']]);
@@ -138,8 +136,8 @@ final class UsuarioController
     {
         $vinculo = $this->vinculo($req->id());
         $this->exigirPodeGerenciar($vinculo['papel']);
-        $temSenha = (int) Db::valor('SELECT senha_hash IS NOT NULL FROM usuarios WHERE id = ?', [$vinculo['usuario_id']]);
-        Db::table('vinculos')->where('id', $vinculo['id'])->update(['status' => $temSenha ? 'ativo' : 'convidado']);
+        // Só volta a "ativo" quem já tinha aceitado o vínculo alguma vez.
+        Db::table('vinculos')->where('id', $vinculo['id'])->update(['status' => $vinculo['aceito_em'] !== null ? 'ativo' : 'convidado']);
         return Response::data($this->detalhe((int) $vinculo['usuario_id']));
     }
 
@@ -159,7 +157,10 @@ final class UsuarioController
     /** Foto de qualquer membro da escola (para chat, listas etc.). */
     public function foto(Request $req): Response
     {
-        $this->vinculo($req->id());
+        $vinculo = $this->vinculo($req->id());
+        if ($vinculo['status'] === 'convidado' && !Pessoas::contaExclusiva($req->id())) {
+            throw HttpException::naoEncontrado('Foto não encontrada.');
+        }
         return MeController::respostaFoto($req->id());
     }
 
@@ -185,6 +186,10 @@ final class UsuarioController
               WHERE u.id = ?',
             [Context::escolaId(), $usuarioId]
         ) ?? throw HttpException::naoEncontrado('Usuário não encontrado nesta escola.');
+        // Antes do aceite, conta que já existe na plataforma não expõe dados pessoais.
+        if ($u['status'] === 'convidado' && !Pessoas::contaExclusiva($usuarioId)) {
+            return ['id' => (int) $u['id'], 'email' => $u['email'], 'nome' => null, 'papel' => $u['papel'], 'status' => $u['status'], 'aguardando_aceite' => true];
+        }
         $u['tem_foto'] = $u['foto_arquivo_id'] !== null;
         unset($u['foto_arquivo_id']);
         $u = Pessoas::publico($u);

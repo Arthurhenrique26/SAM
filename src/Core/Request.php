@@ -55,7 +55,26 @@ final class Request
             }
         }
 
-        return new self($method, rtrim($path, '/') ?: '/', $_GET, $body, $headers, $_FILES, $_SERVER['REMOTE_ADDR'] ?? '0.0.0.0');
+        return new self($method, rtrim($path, '/') ?: '/', $_GET, $body, $headers, $_FILES, self::ipDoCliente($headers));
+    }
+
+    /**
+     * IP real do cliente. Atrás de proxies (Cloud Run, Firebase Hosting, load
+     * balancer) o REMOTE_ADDR é do proxy; TRUSTED_PROXY_HOPS diz quantos saltos
+     * finais do X-Forwarded-For são confiáveis. Com 0 (padrão) o cabeçalho é
+     * ignorado: o cliente poderia forjá-lo para escapar do limite de tentativas.
+     */
+    private static function ipDoCliente(array $headers): string
+    {
+        $remoto = (string) ($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0');
+        $saltos = (int) Env::get('TRUSTED_PROXY_HOPS', 0);
+        if ($saltos <= 0 || empty($headers['x-forwarded-for'])) {
+            return $remoto;
+        }
+        $cadeia = array_values(array_filter(array_map('trim', explode(',', (string) $headers['x-forwarded-for']))));
+        $cadeia[] = $remoto;
+        $ip = $cadeia[max(0, count($cadeia) - 1 - $saltos)];
+        return filter_var($ip, FILTER_VALIDATE_IP) ? $ip : $remoto;
     }
 
     public function input(string $chave, mixed $padrao = null): mixed
@@ -71,7 +90,11 @@ final class Request
     public function query(string $chave, mixed $padrao = null): mixed
     {
         $valor = $this->query[$chave] ?? null;
-        return ($valor === null || $valor === '') ? $padrao : $valor;
+        if (!is_scalar($valor)) {
+            return $padrao; // ?campo[]=... não é aceito em filtros
+        }
+        $valor = mb_substr((string) $valor, 0, 500);
+        return $valor === '' ? $padrao : $valor;
     }
 
     public function queryInt(string $chave): ?int
