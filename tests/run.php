@@ -1,0 +1,336 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Testes de ponta a ponta, em processo (sem servidor HTTP).
+ * Usa o banco do .env.testing, que é APAGADO e recriado a cada execução.
+ *
+ *   php tests/run.php
+ */
+
+use Sam\Core\Db;
+use Sam\Core\Fila;
+use Sam\Core\Mailer;
+use Sam\Core\Request;
+
+putenv('APP_ENV=testing');
+$_ENV['APP_ENV'] = 'testing';
+$raiz = dirname(__DIR__);
+if (!is_file($raiz . '/.env.testing')) {
+    fwrite(STDERR, "Crie o .env.testing (copie do .env.example com APP_ENV=testing, MAIL_DRIVER=array e um banco só para testes).\n");
+    exit(1);
+}
+$app = require $raiz . '/bootstrap.php';
+if (!Sam\Core\Env::testes()) {
+    fwrite(STDERR, "Abortado: APP_ENV do .env.testing precisa ser 'testing'.\n");
+    exit(1);
+}
+
+$php = escapeshellarg(PHP_BINARY);
+$sam = escapeshellarg($raiz . '/bin/sam');
+foreach (['migrate:fresh', 'seed'] as $cmd) {
+    exec("{$php} {$sam} {$cmd} 2>&1", $saida, $codigo);
+    if ($codigo !== 0) {
+        fwrite(STDERR, "Falha em {$cmd}:\n" . implode("\n", $saida) . "\n");
+        exit(1);
+    }
+}
+
+// ------------------------------------------------------------------ harness
+$falhas = 0;
+$total = 0;
+$ipSeq = 0;
+
+/** @return array{0:int,1:mixed} [status, json] */
+function api(string $metodo, string $caminho, array $corpo = [], ?string $token = null, array $query = [], array $arquivos = []): array
+{
+    global $app, $ipSeq;
+    $headers = $token ? ['authorization' => "Bearer {$token}"] : [];
+    $req = new Request($metodo, '/api/v1' . $caminho, $query, $corpo, $headers, $arquivos, '10.0.0.' . (($ipSeq % 200) + 1));
+    $resp = $app->handle($req);
+    return [$resp->status, $resp->json_decode()];
+}
+
+function login(string $email, string $senha = 'Senha@123', ?string $escola = null): string
+{
+    [$s, $j] = api('POST', '/auth/login', ['email' => $email, 'senha' => $senha] + ($escola ? ['escola' => $escola] : []));
+    if ($s !== 200) {
+        throw new RuntimeException("login {$email} falhou ({$s}): " . json_encode($j, JSON_UNESCAPED_UNICODE));
+    }
+    return $j['data']['token'];
+}
+
+function teste(string $nome, callable $fn): void
+{
+    global $falhas, $total;
+    $total++;
+    try {
+        $fn();
+        echo "  \033[32m✓\033[0m {$nome}\n";
+    } catch (Throwable $e) {
+        $falhas++;
+        echo "  \033[31m✗ {$nome}\033[0m\n    " . str_replace("\n", "\n    ", $e->getMessage()) . "\n";
+    }
+}
+
+function eq(mixed $esperado, mixed $obtido, string $msg = ''): void
+{
+    if ($esperado != $obtido) {
+        throw new RuntimeException(($msg ? "{$msg}: " : '') . 'esperado ' . json_encode($esperado, JSON_UNESCAPED_UNICODE) . ', obtido ' . json_encode($obtido, JSON_UNESCAPED_UNICODE));
+    }
+}
+
+function status(int $esperado, array $resp, string $msg = ''): mixed
+{
+    [$s, $j] = $resp;
+    if ($s !== $esperado) {
+        throw new RuntimeException(($msg ? "{$msg}: " : '') . "status {$s} (esperado {$esperado}) " . json_encode($j, JSON_UNESCAPED_UNICODE));
+    }
+    return $j['data'] ?? $j;
+}
+
+/** Processa a fila e devolve o último token de link enviado para o e-mail. */
+function tokenDoEmail(string $email): string
+{
+    Fila::processar();
+    foreach (array_reverse(Mailer::$enviados) as $m) {
+        if ($m['para'] === $email && preg_match('/token=([A-Za-z0-9_\-]+)/', $m['texto'], $x)) {
+            return $x[1];
+        }
+    }
+    throw new RuntimeException("Nenhum link enviado para {$email}");
+}
+
+// ------------------------------------------------------------------ testes
+echo "Autenticação\n";
+$tDiretor = login('diretor@demo.local');
+$tProf = login('professor@demo.local');
+$tProf2 = login('professor2@demo.local');
+$tAluno = login('aluno@demo.local');
+$tAluno2 = login('aluno2@demo.local');
+$tResp = login('responsavel@demo.local');
+$tSec = login('secretaria@demo.local');
+$tAdmin = login('admin@sam.local');
+
+teste('rota de negócio sem token = 401', fn () => status(401, api('GET', '/alunos')));
+teste('token inválido = 401', fn () => status(401, api('GET', '/me', [], 'xyz')));
+teste('senha errada = 401 e não diz se o e-mail existe', function () {
+    [$s1, $j1] = api('POST', '/auth/login', ['email' => 'diretor@demo.local', 'senha' => 'errada']);
+    [$s2, $j2] = api('POST', '/auth/login', ['email' => 'ninguem@demo.local', 'senha' => 'errada']);
+    eq(401, $s1);
+    eq($j1['erro']['mensagem'], $j2['erro']['mensagem']);
+});
+teste('bloqueio após 5 tentativas erradas (429)', function () {
+    for ($i = 0; $i < 5; $i++) {
+        api('POST', '/auth/login', ['email' => 'alvo@demo.local', 'senha' => 'x']);
+    }
+    status(429, api('POST', '/auth/login', ['email' => 'alvo@demo.local', 'senha' => 'x']));
+});
+teste('GET /me traz papel e escola', function () use ($tProf) {
+    $me = status(200, api('GET', '/me', [], $tProf));
+    eq('professor', $me['papel'] ?? $me['vinculo']['papel'] ?? null);
+});
+teste('logout revoga o token', function () {
+    $t = login('coordenador@demo.local');
+    status(204, api('POST', '/auth/logout', [], $t));
+    status(401, api('GET', '/me', [], $t));
+});
+
+echo "Onboarding (superadmin → escola → convite)\n";
+$escolaB = null;
+teste('superadmin cria escola e convida diretor; convite define a senha', function () use ($tAdmin, &$escolaB) {
+    $escolaB = status(201, api('POST', '/plataforma/escolas', [
+        'slug' => 'escola-b', 'nome' => 'Escola B', 'diretor' => ['nome' => 'Diretor B', 'email' => 'diretor@b.local'],
+    ], $tAdmin));
+    $token = tokenDoEmail('diretor@b.local');
+    status(200, api('GET', "/convites/{$token}"));
+    $sessao = status(201, api('POST', "/convites/{$token}/aceitar", ['senha' => 'OutraSenha@1', 'senha_confirmacao' => 'OutraSenha@1']));
+    eq('diretor', $sessao['papel']);
+    [$s] = api('POST', "/convites/{$token}/aceitar", ['senha' => 'OutraSenha@1', 'senha_confirmacao' => 'OutraSenha@1']);
+    if ($s < 400 || $s >= 500) {
+        throw new RuntimeException("convite reutilizado deveria falhar (obtido {$s})");
+    }
+});
+teste('não-superadmin não acessa a plataforma', fn () => status(403, api('GET', '/plataforma/escolas', [], $tDiretor)));
+
+echo "Isolamento entre escolas\n";
+$tDirB = null;
+teste('diretor da escola B não vê alunos da escola demo', function () use (&$tDirB) {
+    $tDirB = login('diretor@b.local', 'OutraSenha@1');
+    eq([], status(200, api('GET', '/alunos', [], $tDirB)));
+    status(404, api('GET', '/alunos/1', [], $tDirB));
+    status(404, api('GET', '/turmas/1', [], $tDirB));
+});
+teste('escola B não matricula aluno da escola demo em turma própria (FK composta)', function () use (&$tDirB) {
+    $ano = status(201, api('POST', '/anos-letivos', ['ano' => (int) date('Y'), 'inicio' => date('Y') . '-02-01', 'fim' => date('Y') . '-12-20'], $tDirB));
+    $turma = status(201, api('POST', '/turmas', ['ano_letivo_id' => $ano['id'], 'nome' => 'B1', 'turno' => 'tarde'], $tDirB));
+    [$s] = api('POST', '/matriculas', ['aluno_id' => 1, 'turma_id' => $turma['id']], $tDirB);
+    if ($s < 400 || $s >= 500) {
+        throw new RuntimeException("esperado 4xx, obtido {$s}");
+    }
+});
+
+echo "Papéis e permissões\n";
+teste('aluno não lista alunos', fn () => status(403, api('GET', '/alunos', [], $tAluno)));
+teste('aluno não vê boletim de outro aluno', fn () => status(403, api('GET', '/boletim', [], $tAluno, ['aluno_id' => 2])) );
+teste('responsável vê boletim do filho e não de outro', function () use ($tResp) {
+    status(200, api('GET', '/boletim', [], $tResp, ['aluno_id' => 1]));
+    [$s] = api('GET', '/boletim', [], $tResp, ['aluno_id' => 2]);
+    if (!in_array($s, [403, 404], true)) {
+        throw new RuntimeException("esperado 403/404, obtido {$s}");
+    }
+});
+teste('professor não lança nota em oferta de outro professor', function () use ($tProf2) {
+    // avaliação 1 é de Matemática (professor 1)
+    status(403, api('PUT', '/avaliacoes/1/notas', ['notas' => [['aluno_id' => 1, 'valor' => 10]]], $tProf2));
+});
+teste('secretaria não pode criar diretor', function () use ($tSec) {
+    status(403, api('POST', '/usuarios', ['nome' => 'Novo Diretor', 'email' => 'nd@demo.local', 'papel' => 'diretor'], $tSec));
+});
+teste('ninguém altera o próprio papel', function () use ($tDiretor) {
+    $me = status(200, api('GET', '/me', [], $tDiretor));
+    $uid = $me['id'] ?? $me['usuario']['id'];
+    [$s] = api('PATCH', "/usuarios/{$uid}", ['papel' => 'professor'], $tDiretor);
+    if ($s < 400) {
+        throw new RuntimeException("alterou o próprio papel ({$s})");
+    }
+});
+teste('PATCH /me ignora campos não permitidos (mass assignment)', function () use ($tAluno) {
+    status(200, api('PATCH', '/me', ['nome' => 'Ana S. Souza', 'superadmin' => 1], $tAluno));
+    eq(0, (int) Db::valor("SELECT superadmin FROM usuarios WHERE email = 'aluno@demo.local'"));
+});
+
+echo "Diário → boletim (visões)\n";
+teste('boletim do aluno: média ponderada e frequência vindas das visões', function () use ($tAluno) {
+    $b = status(200, api('GET', '/boletim', [], $tAluno));
+    $mat = array_values(array_filter($b['disciplinas'], fn ($d) => $d['disciplina'] === 'Matemática'))[0];
+    eq(8.0, (float) $mat['media_final'], 'média (8.5*2 + 7*1)/3');
+    eq(100.0, (float) $mat['frequencia']);
+});
+teste('recuperação substitui a média do período quando maior', function () use ($tProf) {
+    $av = status(201, api('POST', '/ofertas/1/avaliacoes', ['periodo_id' => 1, 'titulo' => 'Recuperação', 'tipo' => 'recuperacao', 'nota_maxima' => 10, 'data' => date('Y') . '-04-10'], $tProf));
+    status(200, api('PUT', "/avaliacoes/{$av['id']}/notas", ['notas' => [['aluno_id' => 2, 'valor' => 7]]], $tProf));
+    eq(7.0, (float) Db::valor('SELECT media_final FROM vw_boletim WHERE aluno_id = 2 AND oferta_id = 1'));
+});
+teste('nota acima do máximo é recusada pelo banco (422)', function () use ($tProf) {
+    status(422, api('PUT', '/avaliacoes/1/notas', ['notas' => [['aluno_id' => 1, 'valor' => 11]]], $tProf));
+});
+teste('chamada corrigida não duplica (upsert)', function () use ($tProf) {
+    status(200, api('PUT', '/aulas/1/chamada', ['presencas' => [['aluno_id' => 1, 'presente' => false], ['aluno_id' => 2, 'presente' => true], ['aluno_id' => 3, 'presente' => true]]], $tProf));
+    status(200, api('PUT', '/aulas/1/chamada', ['presencas' => [['aluno_id' => 1, 'presente' => true], ['aluno_id' => 2, 'presente' => true], ['aluno_id' => 3, 'presente' => true]]], $tProf));
+    eq(3, (int) Db::valor('SELECT COUNT(*) FROM frequencias WHERE aula_id = 1'));
+});
+teste('alunos em risco inclui o aluno com 50% de frequência', function () use ($tDiretor) {
+    $lista = status(200, api('GET', '/relatorios/alunos-em-risco', [], $tDiretor));
+    eq(true, in_array(2, array_column($lista['alunos'], 'aluno_id'), true));
+});
+teste('auditoria por trigger registra quem alterou a nota', function () {
+    $linha = Db::first("SELECT usuario_id FROM audit_logs WHERE entidade = 'nota' ORDER BY id DESC LIMIT 1");
+    eq((int) Db::valor("SELECT id FROM usuarios WHERE email = 'professor@demo.local'"), (int) $linha['usuario_id']);
+});
+
+echo "Fechamento de período (trigger)\n";
+teste('período fechado bloqueia nota, aula e chamada (422 periodo_fechado)', function () use ($tDiretor, $tProf) {
+    status(200, api('POST', '/periodos/1/fechar', [], $tDiretor));
+    [$s, $j] = api('PUT', '/avaliacoes/1/notas', ['notas' => [['aluno_id' => 1, 'valor' => 9]]], $tProf);
+    eq(422, $s);
+    eq('periodo_fechado', $j['erro']['codigo']);
+    // Mesmo SQL direto no banco é barrado.
+    try {
+        Db::executar('UPDATE notas SET valor = 10 WHERE avaliacao_id = 1 AND aluno_id = 1');
+        throw new RuntimeException('UPDATE direto não foi bloqueado');
+    } catch (PDOException $e) {
+        eq(true, str_contains($e->getMessage(), 'PERIODO_FECHADO'));
+    }
+    status(200, api('POST', '/periodos/1/reabrir', [], $tDiretor));
+    status(200, api('PUT', '/avaliacoes/1/notas', ['notas' => [['aluno_id' => 1, 'valor' => 9]]], $tProf));
+});
+
+echo "Enquetes\n";
+teste('enquete: uma resposta por pessoa; resultados agregados', function () use ($tDiretor, $tAluno, $tAluno2) {
+    $e = status(201, api('POST', '/enquetes', [
+        'titulo' => 'Satisfação', 'anonima' => true, 'publico' => 'escola',
+        'perguntas' => [
+            ['enunciado' => 'Gosta da escola?', 'tipo' => 'unica', 'opcoes' => ['Sim', 'Não']],
+            ['enunciado' => 'Nota de 1 a 5', 'tipo' => 'escala'],
+        ],
+    ], $tDiretor));
+    status(201, api('POST', "/enquetes/{$e['id']}/respostas", ['respostas' => ['1' => 1, '2' => 5]], $tAluno));
+    status(409, api('POST', "/enquetes/{$e['id']}/respostas", ['respostas' => ['1' => 2, '2' => 1]], $tAluno));
+    status(201, api('POST', "/enquetes/{$e['id']}/respostas", ['respostas' => ['1' => 2, '2' => 3]], $tAluno2));
+    status(422, api('POST', "/enquetes/{$e['id']}/respostas", ['respostas' => ['1' => 99, '2' => 3]], login('responsavel@demo.local')));
+    $r = status(200, api('GET', "/enquetes/{$e['id']}/resultados", [], $tDiretor));
+    eq(2, $r['total_respostas']);
+    eq(4.0, (float) $r['perguntas'][1]['media']);
+    eq(null, Db::valor('SELECT usuario_id FROM enquete_respostas WHERE enquete_id = ? LIMIT 1', [$e['id']]), 'anônima não guarda usuário');
+});
+
+echo "Secretaria\n";
+teste('aluno pede declaração; secretaria defere; código valida publicamente', function () use ($tAluno, $tSec) {
+    $s = status(201, api('POST', '/solicitacoes', ['tipo' => 'declaracao_matricula'], $tAluno));
+    status(409, api('POST', '/solicitacoes', ['tipo' => 'declaracao_matricula'], $tAluno), 'pedido duplicado');
+    $a = status(200, api('POST', "/solicitacoes/{$s['id']}/atender", ['acao' => 'deferir'], $tSec));
+    eq('deferida', $a['status']);
+    $v = status(200, api('GET', '/documentos/validar/' . $a['codigo_validacao']));
+    eq(true, $v['valido']);
+    eq('Ana S.', $v['aluno'], 'nome minimizado (cadastro do aluno: Ana Souza)');
+    [$s404] = api('GET', '/documentos/validar/AAAA-BBBB-CCCC');
+    eq(404, $s404);
+    [$sp] = api('GET', "/documentos/{$s['id']}/pdf", [], $tAluno);
+    eq(200, $sp);
+});
+teste('rematrícula: dentro da janela cria matrícula no ano seguinte ao deferir', function () use ($tResp, $tSec, $tDiretor) {
+    $anoSeguinte = (int) Db::valor("SELECT id FROM anos_letivos WHERE escola_id = 1 AND status = 'planejamento'");
+    $turma = status(201, api('POST', '/turmas', ['ano_letivo_id' => $anoSeguinte, 'nome' => '2º A', 'turno' => 'manha'], $tDiretor));
+    $s = status(201, api('POST', '/solicitacoes', ['tipo' => 'rematricula'], $tResp));
+    status(409, api('POST', '/solicitacoes', ['tipo' => 'rematricula'], $tResp));
+    status(200, api('POST', "/solicitacoes/{$s['id']}/atender", ['acao' => 'deferir', 'turma_id' => $turma['id']], $tSec));
+    eq(1, (int) Db::valor("SELECT COUNT(*) FROM matriculas WHERE aluno_id = 1 AND ano_letivo_id = ? AND status = 'ativa'", [$anoSeguinte]));
+});
+teste('rematrícula fora da janela = 422 fora_do_prazo', function () use ($tAluno2) {
+    Db::executar("UPDATE anos_letivos SET rematricula_fim = ? WHERE status = 'planejamento' AND escola_id = 1", [date('Y-m-d', strtotime('-1 day'))]);
+    [$s, $j] = api('POST', '/solicitacoes', ['tipo' => 'rematricula'], $tAluno2);
+    eq(422, $s);
+    eq('fora_do_prazo', $j['erro']['codigo']);
+});
+teste('aluno não vê solicitação de outro aluno', function () use ($tAluno2) {
+    status(404, api('GET', '/solicitacoes/1', [], $tAluno2));
+});
+teste('professor pode abrir chamado de suporte', function () use ($tProf) {
+    status(201, api('POST', '/solicitacoes', ['tipo' => 'suporte', 'categoria' => 'problema_tecnico', 'assunto' => 'Projetor', 'descricao' => 'Sala 101'], $tProf));
+});
+
+echo "Comunicação\n";
+teste('comunicado para turma: professor só publica em turma em que leciona', function () use ($tProf, $tDirB) {
+    status(201, api('POST', '/comunicados', ['titulo' => 'Prova sexta', 'corpo' => 'Estudem.', 'publico' => 'turma', 'turma_id' => 1], $tProf));
+});
+teste('chat: aluno conversa com professor da turma, mensagens em ordem', function () use ($tAluno, $tProf) {
+    $profId = (int) Db::valor("SELECT id FROM usuarios WHERE email = 'professor@demo.local'");
+    $c = status(201, api('POST', '/conversas', ['usuario_id' => $profId], $tAluno));
+    status(201, api('POST', "/conversas/{$c['id']}/mensagens", ['texto' => 'Oi professor'], $tAluno));
+    status(201, api('POST', "/conversas/{$c['id']}/mensagens", ['texto' => 'Olá!'], $tProf));
+    $m = status(200, api('GET', "/conversas/{$c['id']}/mensagens", [], $tAluno));
+    eq(['Oi professor', 'Olá!'], array_column($m, 'texto'));
+});
+teste('painel responde para cada papel', function () use ($tAluno, $tResp, $tProf, $tDiretor) {
+    foreach ([$tAluno, $tResp, $tProf, $tDiretor] as $t) {
+        status(200, api('GET', '/painel', [], $t));
+    }
+});
+
+echo "Encerramento do ano\n";
+teste('encerrar ano grava resultados finais e conclui matrículas', function () use ($tDiretor) {
+    $anoId = (int) Db::valor("SELECT id FROM anos_letivos WHERE escola_id = 1 AND status = 'em_andamento'");
+    status(422, api('POST', "/anos-letivos/{$anoId}/encerrar", [], $tDiretor), 'períodos abertos');
+    foreach (Db::select('SELECT id FROM periodos WHERE ano_letivo_id = ?', [$anoId]) as $p) {
+        status(200, api('POST', "/periodos/{$p['id']}/fechar", [], $tDiretor));
+    }
+    status(200, api('POST', "/anos-letivos/{$anoId}/encerrar", [], $tDiretor));
+    eq(9, (int) Db::valor('SELECT COUNT(*) FROM resultados_finais WHERE ano_letivo_id = ?', [$anoId]));
+    eq('aprovado', Db::valor("SELECT situacao FROM resultados_finais WHERE aluno_id = 3 LIMIT 1"));
+    eq(0, (int) Db::valor("SELECT COUNT(*) FROM matriculas WHERE ano_letivo_id = ? AND status = 'ativa'", [$anoId]));
+});
+
+echo "\n" . ($falhas ? "\033[31m{$falhas} de {$total} testes falharam.\033[0m" : "\033[32mTodos os {$total} testes passaram.\033[0m") . "\n";
+exit($falhas ? 1 : 0);

@@ -1,1 +1,7 @@
 /vendor/
+.env
+.env.testing
+/storage/logs/*
+!/storage/logs/.gitkeep
+/storage/app/*
+!/storage/app/.gitkeep

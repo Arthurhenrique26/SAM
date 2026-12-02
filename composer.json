@@ -1,18 +1,28 @@
 {
-    "name": "arthu/sam",
-    "description": "projeto TCC",
+    "name": "sam/backend",
+    "description": "SAM - API de gestão escolar multi-tenant em PHP puro",
+    "type": "project",
+    "license": "proprietary",
+    "require": {
+        "php": ">=8.2",
+        "ext-pdo": "*",
+        "ext-json": "*",
+        "ext-mbstring": "*",
+        "ext-openssl": "*",
+        "ext-fileinfo": "*",
+        "phpmailer/phpmailer": "^6.9"
+    },
     "autoload": {
         "psr-4": {
-            "Arthu\\Sam\\": "src/"
+            "Sam\\": "src/"
         }
     },
-    "authors": [
-        {
-            "name": "ZaderG18",
-            "email": "arthurhenriquegr818@gmail.com"
-        }
-    ],
-    "require": {
-        "setasign/fpdf": "^1.8"
+    "scripts": {
+        "test": "php tests/run.php",
+        "migrate": "php bin/sam migrate",
+        "serve": "php -S localhost:8000 -t public public/index.php"
+    },
+    "config": {
+        "sort-packages": true
     }
 }

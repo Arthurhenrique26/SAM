@@ -1,0 +1,374 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Linha de comando do SAM.
+ *
+ *   php bin/sam migrate              aplica as migrações pendentes (cria o banco se não existir)
+ *   php bin/sam migrate:fresh        APAGA tudo e recria (bloqueado em produção)
+ *   php bin/sam seed                 dados de demonstração (bloqueado em produção)
+ *   php bin/sam key:generate         gera APP_KEY no .env
+ *   php bin/sam superadmin:create    cria/promove um administrador da plataforma
+ *   php bin/sam worker [--once]      processa a fila de e-mails
+ *   php bin/sam routes               lista as rotas
+ */
+
+use Sam\Core\Crypto;
+use Sam\Core\Db;
+use Sam\Core\Env;
+use Sam\Core\Fila;
+
+$raiz = dirname(__DIR__);
+$app = require $raiz . '/bootstrap.php';
+
+$comando = $argv[1] ?? 'ajuda';
+$opcoes = array_slice($argv, 2);
+
+try {
+    match ($comando) {
+        'migrate' => migrar($raiz),
+        'migrate:fresh' => fresh($raiz),
+        'seed' => seed(),
+        'key:generate' => gerarChave($raiz, in_array('--force', $opcoes, true)),
+        'superadmin:create' => criarSuperadmin($opcoes),
+        'worker' => worker(in_array('--once', $opcoes, true)),
+        'routes' => rotas($app),
+        default => ajuda(),
+    };
+} catch (Throwable $e) {
+    fwrite(STDERR, "\nErro: " . $e->getMessage() . "\n");
+    exit(1);
+}
+
+function ajuda(): void
+{
+    echo <<<TXT
+    SAM - comandos:
+      migrate              aplica migrações pendentes
+      migrate:fresh        apaga e recria o banco (não roda em produção)
+      seed                 dados de demonstração (não roda em produção)
+      key:generate         gera APP_KEY no .env (--force para trocar)
+      superadmin:create    --email=... --nome=... [--senha=...]
+      worker               processa a fila (--once para uma passada)
+      routes               lista as rotas da API
+
+    TXT;
+}
+
+/** Conecta e cria o banco se ele ainda não existir. */
+function conectar(): void
+{
+    try {
+        Db::pdo();
+    } catch (PDOException $e) {
+        if ((int) ($e->errorInfo[1] ?? 0) !== 1049 && !str_contains($e->getMessage(), '1049')) {
+            throw $e;
+        }
+        $nome = Env::exigir('DB_DATABASE');
+        if (!preg_match('/^[A-Za-z0-9_]+$/', $nome)) {
+            throw new RuntimeException('Nome de banco inválido.');
+        }
+        $pdo = new PDO(
+            sprintf('mysql:host=%s;port=%s;charset=utf8mb4', Env::get('DB_HOST', '127.0.0.1'), Env::get('DB_PORT', '3306')),
+            (string) Env::get('DB_USERNAME', 'root'),
+            (string) Env::get('DB_PASSWORD', ''),
+            [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]
+        );
+        $pdo->exec("CREATE DATABASE `{$nome}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
+        echo "Banco {$nome} criado.\n";
+        Db::pdo();
+    }
+}
+
+/** Divide um arquivo SQL em comandos, respeitando "DELIMITER $$" (triggers/procedures). */
+function comandosSql(string $sql): array
+{
+    $comandos = [];
+    $atual = '';
+    $delimitador = ';';
+    foreach (preg_split('/\R/', $sql) as $linha) {
+        if (preg_match('/^\s*DELIMITER\s+(\S+)\s*$/i', $linha, $m)) {
+            $delimitador = $m[1];
+            continue;
+        }
+        if ($atual === '' && (trim($linha) === '' || str_starts_with(ltrim($linha), '--'))) {
+            continue;
+        }
+        $atual .= $linha . "\n";
+        if (str_ends_with(rtrim($linha), $delimitador)) {
+            $comando = trim(substr(rtrim($atual), 0, -strlen($delimitador)));
+            if ($comando !== '') {
+                $comandos[] = $comando;
+            }
+            $atual = '';
+        }
+    }
+    if (trim($atual) !== '') {
+        $comandos[] = trim($atual);
+    }
+    return $comandos;
+}
+
+function migrar(string $raiz): void
+{
+    conectar();
+    $pdo = Db::pdo();
+    $pdo->exec('CREATE TABLE IF NOT EXISTS migrations (
+        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        nome VARCHAR(190) NOT NULL UNIQUE,
+        executada_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
+    $feitas = array_column(Db::select('SELECT nome FROM migrations'), 'nome');
+    $arquivos = glob($raiz . '/database/migrations/*.sql');
+    sort($arquivos);
+    $novas = 0;
+    foreach ($arquivos as $arquivo) {
+        $nome = basename($arquivo);
+        if (in_array($nome, $feitas, true)) {
+            continue;
+        }
+        echo "Migrando {$nome}... ";
+        // DDL no MySQL faz commit implícito: cada comando é aplicado na hora.
+        foreach (comandosSql((string) file_get_contents($arquivo)) as $i => $comando) {
+            try {
+                $pdo->exec($comando);
+            } catch (PDOException $e) {
+                throw new RuntimeException("{$nome}, comando " . ($i + 1) . ': ' . $e->getMessage() . "\n" . mb_substr($comando, 0, 300));
+            }
+        }
+        Db::executar('INSERT INTO migrations (nome) VALUES (?)', [$nome]);
+        echo "ok\n";
+        $novas++;
+    }
+    echo $novas ? "{$novas} migração(ões) aplicada(s).\n" : "Nada a migrar.\n";
+}
+
+function fresh(string $raiz): void
+{
+    if (Env::producao()) {
+        throw new RuntimeException('migrate:fresh é bloqueado em produção.');
+    }
+    conectar();
+    $pdo = Db::pdo();
+    $banco = Env::exigir('DB_DATABASE');
+    $pdo->exec('SET FOREIGN_KEY_CHECKS = 0');
+    foreach (Db::select('SELECT TRIGGER_NAME AS n FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = ?', [$banco]) as $t) {
+        $pdo->exec("DROP TRIGGER IF EXISTS `{$t['n']}`");
+    }
+    foreach (Db::select('SELECT ROUTINE_NAME AS n, ROUTINE_TYPE AS t FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ?', [$banco]) as $r) {
+        $pdo->exec("DROP {$r['t']} IF EXISTS `{$r['n']}`");
+    }
+    foreach (Db::select('SELECT TABLE_NAME AS n, TABLE_TYPE AS t FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?', [$banco]) as $t) {
+        $pdo->exec(($t['t'] === 'VIEW' ? 'DROP VIEW IF EXISTS' : 'DROP TABLE IF EXISTS') . " `{$t['n']}`");
+    }
+    $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
+    echo "Banco {$banco} limpo.\n";
+    migrar($raiz);
+}
+
+function gerarChave(string $raiz, bool $forcar): void
+{
+    $arquivo = $raiz . (Env::testes() && is_file($raiz . '/.env.testing') ? '/.env.testing' : '/.env');
+    if (!is_file($arquivo)) {
+        copy($raiz . '/.env.example', $arquivo);
+        echo ".env criado a partir do .env.example.\n";
+    }
+    $conteudo = (string) file_get_contents($arquivo);
+    if (preg_match('/^APP_KEY=(.+)$/m', $conteudo) && !$forcar) {
+        echo "APP_KEY já existe. Trocar a chave torna CPFs cifrados ilegíveis; use --force se tiver certeza.\n";
+        return;
+    }
+    $chave = Crypto::gerarChave();
+    $conteudo = preg_match('/^APP_KEY=.*$/m', $conteudo)
+        ? preg_replace('/^APP_KEY=.*$/m', 'APP_KEY=' . $chave, $conteudo)
+        : rtrim($conteudo) . "\nAPP_KEY={$chave}\n";
+    file_put_contents($arquivo, $conteudo);
+    echo "APP_KEY gerada.\n";
+}
+
+function opcao(array $opcoes, string $nome): ?string
+{
+    foreach ($opcoes as $o) {
+        if (str_starts_with($o, "--{$nome}=")) {
+            return substr($o, strlen($nome) + 3);
+        }
+    }
+    return null;
+}
+
+function criarSuperadmin(array $opcoes): void
+{
+    conectar();
+    $email = strtolower(trim((string) opcao($opcoes, 'email')));
+    $nome = trim((string) (opcao($opcoes, 'nome') ?? 'Administrador'));
+    if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        throw new RuntimeException('Informe --email=endereco válido.');
+    }
+    $senha = opcao($opcoes, 'senha') ?? Crypto::token(12);
+    if (strlen($senha) < 8) {
+        throw new RuntimeException('A senha deve ter pelo menos 8 caracteres.');
+    }
+    $existente = Db::first('SELECT id FROM usuarios WHERE email = ?', [$email]);
+    if ($existente) {
+        Db::executar('UPDATE usuarios SET superadmin = 1, ativo = 1 WHERE id = ?', [$existente['id']]);
+        echo "Usuário {$email} promovido a superadmin.\n";
+        return;
+    }
+    Db::inserir('usuarios', [
+        'nome' => $nome, 'email' => $email, 'senha_hash' => password_hash($senha, PASSWORD_DEFAULT),
+        'superadmin' => 1, 'senha_alterada_em' => Db::agora(),
+    ]);
+    echo "Superadmin criado: {$email}\n" . (opcao($opcoes, 'senha') === null ? "Senha gerada: {$senha}\n" : '');
+}
+
+function worker(bool $umaVez): void
+{
+    conectar();
+    echo "Worker iniciado" . ($umaVez ? ' (uma passada)' : '') . ".\n";
+    do {
+        $n = Fila::processar();
+        if ($n) {
+            echo date('H:i:s') . " {$n} tarefa(s) processada(s)\n";
+        }
+        if (!$umaVez) {
+            sleep($n ? 1 : 5);
+        }
+    } while (!$umaVez);
+}
+
+function rotas(Sam\Core\App $app): void
+{
+    foreach ($app->router()->listar() as $r) {
+        printf("%-7s %-50s %-40s %s\n", $r['metodo'], $r['caminho'], $r['acao'], $r['middleware']);
+    }
+}
+
+/**
+ * Escola de demonstração com equipe, turma, diário e notas do 1º período.
+ * Todos os usuários usam a senha "Senha@123".
+ */
+function seed(): void
+{
+    if (Env::producao()) {
+        throw new RuntimeException('seed é bloqueado em produção.');
+    }
+    conectar();
+    if (Db::valor("SELECT 1 FROM escolas WHERE slug = 'demo'")) {
+        echo "A escola demo já existe (use migrate:fresh para recomeçar).\n";
+        return;
+    }
+    Db::transacao(function () {
+        $hash = password_hash('Senha@123', PASSWORD_DEFAULT);
+        $agora = Db::agora();
+        $usuario = fn (string $nome, string $email, bool $super = false) => Db::inserir('usuarios', [
+            'nome' => $nome, 'email' => $email, 'senha_hash' => $hash, 'superadmin' => (int) $super, 'senha_alterada_em' => $agora,
+        ]);
+
+        $usuario('Administrador da Plataforma', 'admin@sam.local', true);
+        $e = Db::inserir('escolas', [
+            'slug' => 'demo', 'nome' => 'Escola Demonstração', 'cnpj' => '11222333000181',
+            'email' => 'secretaria@demo.local', 'cidade' => 'São Paulo', 'uf' => 'SP', 'endereco' => 'Rua das Flores, 100',
+        ]);
+        $vinculo = fn (int $uid, string $papel) => Db::inserir('vinculos', ['escola_id' => $e, 'usuario_id' => $uid, 'papel' => $papel, 'status' => 'ativo']);
+
+        $equipe = [];
+        foreach ([['Diana Diretora', 'diretor'], ['Carlos Coordenador', 'coordenador'], ['Sara Secretária', 'secretaria'],
+                  ['Paulo Professor', 'professor'], ['Marta Professora', 'professor']] as $i => [$nome, $papel]) {
+            $uid = $usuario($nome, "{$papel}" . ($i === 4 ? '2' : '') . '@demo.local');
+            $vinculo($uid, $papel);
+            $equipe[$i] = $uid;
+        }
+        [, , , $prof1, $prof2] = $equipe;
+
+        $ano = (int) date('Y');
+        $anoId = Db::inserir('anos_letivos', [
+            'escola_id' => $e, 'ano' => $ano, 'inicio' => "{$ano}-02-01", 'fim' => "{$ano}-12-20",
+            'status' => 'em_andamento', 'nota_maxima' => 10, 'media_aprovacao' => 6, 'frequencia_minima' => 75,
+        ]);
+        Db::inserir('anos_letivos', [
+            'escola_id' => $e, 'ano' => $ano + 1, 'inicio' => ($ano + 1) . '-02-01', 'fim' => ($ano + 1) . '-12-20',
+            'status' => 'planejamento', 'rematricula_inicio' => date('Y-m-d', strtotime('-7 days')), 'rematricula_fim' => date('Y-m-d', strtotime('+30 days')),
+        ]);
+        $periodos = [];
+        foreach ([['02-01', '04-15'], ['04-16', '07-05'], ['07-20', '09-30'], ['10-01', '12-20']] as $i => [$ini, $fim]) {
+            $periodos[] = Db::inserir('periodos', [
+                'escola_id' => $e, 'ano_letivo_id' => $anoId, 'nome' => ($i + 1) . 'º bimestre', 'ordem' => $i + 1,
+                'inicio' => "{$ano}-{$ini}", 'fim' => "{$ano}-{$fim}",
+            ]);
+        }
+
+        $curso = Db::inserir('cursos', ['escola_id' => $e, 'nome' => 'Ensino Médio', 'nivel' => 'medio', 'carga_horaria' => 3000]);
+        $disciplinas = [];
+        foreach ([['Matemática', 'MAT', $prof1], ['Língua Portuguesa', 'POR', $prof2], ['Ciências', 'CIE', $prof1]] as [$nome, $cod, $prof]) {
+            $id = Db::inserir('disciplinas', ['escola_id' => $e, 'nome' => $nome, 'codigo' => $cod, 'carga_horaria' => 160]);
+            Db::inserir('curso_disciplinas', ['escola_id' => $e, 'curso_id' => $curso, 'disciplina_id' => $id, 'serie' => '1º ano', 'carga_horaria' => 160]);
+            $disciplinas[] = [$id, $prof];
+        }
+        $turma = Db::inserir('turmas', [
+            'escola_id' => $e, 'ano_letivo_id' => $anoId, 'curso_id' => $curso, 'nome' => '1º A', 'serie' => '1º ano', 'turno' => 'manha', 'sala' => '101', 'capacidade' => 35,
+        ]);
+        $ofertas = [];
+        foreach ($disciplinas as $i => [$disc, $prof]) {
+            $ofertas[] = $of = Db::inserir('ofertas', ['escola_id' => $e, 'turma_id' => $turma, 'disciplina_id' => $disc, 'professor_id' => $prof, 'carga_horaria' => 160]);
+            Db::inserir('horarios', ['escola_id' => $e, 'oferta_id' => $of, 'dia_semana' => $i + 1, 'inicio' => '07:30', 'fim' => '09:10', 'sala' => '101']);
+        }
+
+        // Alunos (dois com login) e um responsável com acesso pedagógico.
+        $alunos = [];
+        foreach ([['Ana Souza', 'aluno@demo.local'], ['Bruno Lima', 'aluno2@demo.local'], ['Clara Dias', null]] as $i => [$nome, $email]) {
+            $uid = $email ? $usuario($nome, $email) : null;
+            if ($uid) {
+                $vinculo($uid, 'aluno');
+            }
+            $alunos[] = $a = Db::inserir('alunos', [
+                'escola_id' => $e, 'usuario_id' => $uid, 'rm' => $ano . str_pad((string) ($i + 1), 5, '0', STR_PAD_LEFT),
+                'nome' => $nome, 'data_nascimento' => ($ano - 15) . '-0' . ($i + 3) . '-10', 'email' => $email,
+            ]);
+            Db::inserir('matriculas', ['escola_id' => $e, 'aluno_id' => $a, 'turma_id' => $turma, 'ano_letivo_id' => $anoId, 'data_inicio' => "{$ano}-02-01"]);
+        }
+        $uidResp = $usuario('Roberto Souza', 'responsavel@demo.local');
+        $vinculo($uidResp, 'responsavel');
+        $resp = Db::inserir('responsaveis', ['escola_id' => $e, 'usuario_id' => $uidResp, 'nome' => 'Roberto Souza', 'email' => 'responsavel@demo.local', 'telefone' => '11999990000']);
+        Db::inserir('aluno_responsavel', ['escola_id' => $e, 'aluno_id' => $alunos[0], 'responsavel_id' => $resp, 'parentesco' => 'pai', 'financeiro' => 1, 'pedagogico' => 1, 'contato_emergencia' => 1]);
+
+        // Diário do 1º bimestre: 4 aulas e 2 avaliações por oferta.
+        $notas = [[8.5, 7.0], [5.0, 4.5], [9.0, 9.5]];
+        foreach ($ofertas as $k => $of) {
+            [$disc, $prof] = $disciplinas[$k];
+            for ($d = 0; $d < 4; $d++) {
+                $aula = Db::inserir('aulas', [
+                    'escola_id' => $e, 'oferta_id' => $of, 'periodo_id' => $periodos[0], 'data' => date('Y-m-d', strtotime("{$ano}-03-02 +" . ($d * 7 + $k) . ' days')),
+                    'quantidade' => 2, 'conteudo' => 'Aula ' . ($d + 1), 'registrado_por' => $prof,
+                ]);
+                foreach ($alunos as $i => $a) {
+                    // Bruno (i=1) falta em metade das aulas: aparece no relatório de risco.
+                    Db::inserir('frequencias', ['escola_id' => $e, 'aula_id' => $aula, 'aluno_id' => $a, 'presente' => (int) !($i === 1 && $d % 2 === 0)]);
+                }
+            }
+            foreach ([['Prova 1', 'prova', 2], ['Trabalho', 'trabalho', 1]] as $j => [$titulo, $tipo, $peso]) {
+                $av = Db::inserir('avaliacoes', [
+                    'escola_id' => $e, 'oferta_id' => $of, 'periodo_id' => $periodos[0], 'titulo' => $titulo, 'tipo' => $tipo,
+                    'peso' => $peso, 'nota_maxima' => 10, 'data' => "{$ano}-04-0" . ($j + 1),
+                ]);
+                foreach ($alunos as $i => $a) {
+                    Db::inserir('notas', ['escola_id' => $e, 'avaliacao_id' => $av, 'aluno_id' => $a, 'valor' => $notas[$i][$j], 'lancado_por' => $prof]);
+                }
+            }
+        }
+
+        Db::inserir('publicacoes', [
+            'escola_id' => $e, 'categoria' => 'comunicado', 'titulo' => 'Bem-vindos ao ano letivo', 'corpo' => 'As aulas começam em fevereiro.',
+            'publico' => 'escola', 'autor_id' => $equipe[0], 'publicado_em' => $agora,
+        ]);
+        Db::inserir('publicacoes', [
+            'escola_id' => $e, 'categoria' => 'faq', 'titulo' => 'Como pedir uma declaração?', 'corpo' => 'Em Solicitações > Nova > Declaração de matrícula.',
+            'publico' => 'escola', 'autor_id' => $equipe[2], 'publicado_em' => $agora,
+        ]);
+    });
+
+    echo "Dados de demonstração criados. Senha de todos: Senha@123\n";
+    echo "  admin@sam.local (superadmin), diretor@demo.local, coordenador@demo.local, secretaria@demo.local,\n";
+    echo "  professor@demo.local, professor2@demo.local, aluno@demo.local, aluno2@demo.local, responsavel@demo.local\n";
+}

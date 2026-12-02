@@ -43,5 +43,6 @@
             "password": ""
         }
     ],
-    "php.version": "8.4"
+    "php.version": "8.4",
+    "python.terminal.useEnvFile": true
 }

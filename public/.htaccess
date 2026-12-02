@@ -1,0 +1,10 @@
+# Apache: aponte o DocumentRoot para esta pasta (public/). Nada fora dela fica acessível.
+Options -Indexes
+RewriteEngine On
+
+# Repassa o cabeçalho Authorization para o PHP
+RewriteCond %{HTTP:Authorization} .
+RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
+
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteRule ^ index.php [L]
