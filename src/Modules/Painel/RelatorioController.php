@@ -52,6 +52,7 @@ final class RelatorioController
         $num = fn ($v) => $v === null ? null : (float) $v;
         return Response::data([
             'turma' => ['id' => (int) $turma['id'], 'nome' => $turma['nome']],
+            'regras' => \Sam\Dominio\Etapas::regras(\Sam\Dominio\Etapas::daTurma((int) $turma['id'])),
             'total_alunos' => count($alunos),
             'disciplinas' => array_map(fn ($d) => [
                 'oferta_id' => (int) $d['oferta_id'],
@@ -87,13 +88,15 @@ final class RelatorioController
             $alunos[$l['aluno_id']] ??= ['aluno_id' => (int) $l['aluno_id'], 'nome' => $l['nome'], 'turma' => $l['turma'], 'disciplinas' => []];
             $alunos[$l['aluno_id']]['disciplinas'][] = [
                 'disciplina' => $l['disciplina'],
+                'forma_avaliacao' => $l['forma_avaliacao'],
                 'media_final' => $l['media_final'] !== null ? (float) $l['media_final'] : null,
+                'media_aprovacao' => (float) $l['media_aprovacao'],
                 'frequencia' => $l['frequencia'] !== null ? (float) $l['frequencia'] : null,
+                'frequencia_minima' => (float) $l['frequencia_minima'],
             ];
         }
         return Response::data([
             'ano' => (int) $ano['ano'],
-            'regras' => ['media_aprovacao' => (float) $ano['media_aprovacao'], 'frequencia_minima' => (float) $ano['frequencia_minima']],
             'alunos' => array_values($alunos),
         ]);
     }

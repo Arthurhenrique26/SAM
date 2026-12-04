@@ -63,6 +63,7 @@ final class TurmaController
     {
         $d = Validator::validar($req->all(), [
             'ano_letivo_id' => 'required|int',
+            'etapa_id' => 'required|int',
             'curso_id' => 'nullable|int',
             'nome' => 'required|string|max:60',
             'serie' => 'nullable|string|max:30',
@@ -75,6 +76,7 @@ final class TurmaController
             throw HttpException::regra('Não é possível criar turma em ano letivo encerrado.');
         }
         Acesso::exigirNaEscola('cursos', $d['curso_id'] ?? null, 'curso_id');
+        $this->exigirEtapaAtiva($d['etapa_id']);
         $id = Db::table('turmas')->insert($d + ['created_at' => Db::agora()]);
         Auditoria::registrar('criar', 'turma', $id, null, $d);
         $req->params['id'] = (string) $id;
@@ -85,6 +87,7 @@ final class TurmaController
     {
         $turma = Db::table('turmas')->findOrFail($req->id(), 'Turma não encontrada.');
         $d = Validator::validar($req->all(), [
+            'etapa_id' => 'int',
             'curso_id' => 'nullable|int',
             'nome' => 'string|max:60',
             'serie' => 'nullable|string|max:30',
@@ -96,9 +99,28 @@ final class TurmaController
         if (array_key_exists('curso_id', $d)) {
             Acesso::exigirNaEscola('cursos', $d['curso_id'], 'curso_id');
         }
+        if (isset($d['etapa_id']) && (int) $d['etapa_id'] !== (int) $turma['etapa_id']) {
+            $this->exigirEtapaAtiva($d['etapa_id']);
+            $temRegistros = Db::valor(
+                'SELECT 1 FROM avaliacoes a JOIN ofertas o ON o.id = a.oferta_id WHERE o.escola_id = ? AND o.turma_id = ?
+                 UNION SELECT 1 FROM pareceres p JOIN matriculas m ON m.id = p.matricula_id WHERE p.escola_id = ? AND m.turma_id = ? LIMIT 1',
+                [Context::escolaId(), $turma['id'], Context::escolaId(), $turma['id']]
+            );
+            if ($temRegistros) {
+                throw HttpException::regra('A turma já tem avaliações ou pareceres: a etapa não pode mais ser trocada.', 'etapa_em_uso');
+            }
+        }
         Db::table('turmas')->where('id', $turma['id'])->update($d);
         Auditoria::registrar('atualizar', 'turma', (int) $turma['id'], $turma, $d);
         return $this->mostrar($req);
+    }
+
+    private function exigirEtapaAtiva(int $etapaId): void
+    {
+        $etapa = Acesso::exigirNaEscola('etapas', $etapaId, 'etapa_id');
+        if (!(int) $etapa['ativo']) {
+            throw HttpException::invalido(['etapa_id' => ['Esta etapa está desativada.']]);
+        }
     }
 
     public function remover(Request $req): Response

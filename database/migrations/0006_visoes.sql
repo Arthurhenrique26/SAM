@@ -3,8 +3,11 @@
 -- lugar. Substituem tabelas antigas preenchidas à mão (desempenho_alunos,
 -- desempenho_turmas, progresso_academico, nota_media, frequencia_atual...).
 --
--- Regras (vindas do ano letivo):
---  * nota de cada avaliação normalizada para a escala do ano (nota_maxima);
+-- Regras (vindas da ETAPA da turma):
+--  * nota de cada avaliação normalizada para a escala da etapa (nota_maxima);
+--  * etapa por conceito: as notas são o "valor" de cada conceito, então o
+--    mesmo cálculo vale; a API converte a média de volta para conceito;
+--  * etapa por parecer: sem média; aprovação só pela frequência mínima;
 --  * média do período = média ponderada pelos pesos; se houver recuperação
 --    no período, vale a maior entre a média e a recuperação;
 --  * média final = média das médias dos períodos com nota;
@@ -34,17 +37,17 @@ SELECT n.escola_id,
        n.aluno_id,
        ROUND(CASE
            WHEN SUM(CASE WHEN av.tipo <> 'recuperacao' THEN av.peso END) IS NULL
-               THEN MAX(CASE WHEN av.tipo = 'recuperacao' THEN n.valor / av.nota_maxima * al.nota_maxima END)
+               THEN MAX(CASE WHEN av.tipo = 'recuperacao' THEN n.valor / av.nota_maxima * e.nota_maxima END)
            ELSE GREATEST(
-               SUM(CASE WHEN av.tipo <> 'recuperacao' THEN n.valor / av.nota_maxima * al.nota_maxima * av.peso END)
+               SUM(CASE WHEN av.tipo <> 'recuperacao' THEN n.valor / av.nota_maxima * e.nota_maxima * av.peso END)
                  / SUM(CASE WHEN av.tipo <> 'recuperacao' THEN av.peso END),
-               COALESCE(MAX(CASE WHEN av.tipo = 'recuperacao' THEN n.valor / av.nota_maxima * al.nota_maxima END), 0))
+               COALESCE(MAX(CASE WHEN av.tipo = 'recuperacao' THEN n.valor / av.nota_maxima * e.nota_maxima END), 0))
        END, 2) AS media
   FROM notas n
   JOIN avaliacoes av ON av.id = n.avaliacao_id
   JOIN ofertas o ON o.id = av.oferta_id
   JOIN turmas t ON t.id = o.turma_id
-  JOIN anos_letivos al ON al.id = t.ano_letivo_id
+  JOIN etapas e ON e.id = t.etapa_id
  GROUP BY n.escola_id, av.oferta_id, av.periodo_id, n.aluno_id;
 
 -- Média final por aluno e oferta.
@@ -82,23 +85,28 @@ SELECT m.escola_id,
        COALESCE(fr.faltas, 0) AS faltas,
        COALESCE(fr.faltas_justificadas, 0) AS faltas_justificadas,
        fr.frequencia,
-       al.media_aprovacao,
-       al.frequencia_minima,
+       e.id AS etapa_id,
+       e.forma_avaliacao,
+       e.nota_maxima,
+       e.media_aprovacao,
+       e.frequencia_minima,
        af.final,
        CASE
            WHEN af.final = 0 THEN 'cursando'
+           WHEN fr.frequencia IS NOT NULL AND fr.frequencia < e.frequencia_minima THEN 'reprovado_frequencia'
+           WHEN e.forma_avaliacao = 'parecer' THEN 'aprovado'
            WHEN mf.media_final IS NULL THEN 'sem_avaliacao'
-           WHEN fr.frequencia IS NOT NULL AND fr.frequencia < al.frequencia_minima THEN 'reprovado_frequencia'
-           WHEN mf.media_final >= al.media_aprovacao THEN 'aprovado'
+           WHEN mf.media_final >= e.media_aprovacao THEN 'aprovado'
            ELSE 'reprovado_nota'
        END AS situacao,
        (af.final = 0 AND (
-            (mf.media_final IS NOT NULL AND mf.media_final < al.media_aprovacao)
-         OR (fr.frequencia IS NOT NULL AND fr.frequencia < al.frequencia_minima))) AS em_risco
+            (e.forma_avaliacao <> 'parecer' AND mf.media_final IS NOT NULL AND mf.media_final < e.media_aprovacao)
+         OR (fr.frequencia IS NOT NULL AND fr.frequencia < e.frequencia_minima))) AS em_risco
   FROM matriculas m
+  JOIN turmas t ON t.id = m.turma_id
+  JOIN etapas e ON e.id = t.etapa_id
   JOIN ofertas o ON o.turma_id = m.turma_id
   JOIN disciplinas d ON d.id = o.disciplina_id
-  JOIN anos_letivos al ON al.id = m.ano_letivo_id
   JOIN vw_ano_final af ON af.ano_letivo_id = m.ano_letivo_id
   LEFT JOIN vw_media_final mf ON mf.oferta_id = o.id AND mf.aluno_id = m.aluno_id
   LEFT JOIN vw_frequencia fr ON fr.oferta_id = o.id AND fr.aluno_id = m.aluno_id;
@@ -106,7 +114,7 @@ SELECT m.escola_id,
 -- Alunos com matrícula ativa abaixo da média ou da frequência mínima em alguma disciplina.
 CREATE OR REPLACE VIEW vw_alunos_em_risco AS
 SELECT b.escola_id, b.ano_letivo_id, b.turma_id, t.nome AS turma, b.aluno_id, a.nome,
-       b.oferta_id, b.disciplina, b.media_final, b.frequencia, b.media_aprovacao, b.frequencia_minima
+       b.oferta_id, b.disciplina, b.forma_avaliacao, b.media_final, b.frequencia, b.media_aprovacao, b.frequencia_minima
   FROM vw_boletim b
   JOIN alunos a ON a.id = b.aluno_id
   JOIN turmas t ON t.id = b.turma_id

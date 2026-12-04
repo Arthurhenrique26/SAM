@@ -130,12 +130,12 @@ final class Documentos
             if ($l['ano'] !== $anoAtual) {
                 $anoAtual = $l['ano'];
                 $pdf->espaco(14)->paragrafo("Ano letivo {$l['ano']} - Turma {$l['turma_nome']}", 11, true);
-                $pdf->linhaTabela(['Ano', 'Componente curricular', 'Média', 'Freq. %', 'CH', 'Situação'], $larguras, 9, true);
+                $pdf->linhaTabela(['Ano', 'Componente curricular', 'Resultado', 'Freq. %', 'CH', 'Situação'], $larguras, 9, true);
             }
             $pdf->linhaTabela([
                 $l['ano'],
                 $l['disciplina_nome'],
-                $l['media_final'] !== null ? number_format((float) $l['media_final'], 2, ',', '') : '-',
+                $l['conceito_final'] ?? ($l['forma_avaliacao'] === 'parecer' ? 'Parecer' : ($l['media_final'] !== null ? number_format((float) $l['media_final'], 2, ',', '') : '-')),
                 $l['frequencia'] !== null ? number_format((float) $l['frequencia'], 1, ',', '') : '-',
                 $l['carga_horaria'] ?? '-',
                 str_replace('_', ' ', $l['situacao']),

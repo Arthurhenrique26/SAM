@@ -11,6 +11,7 @@ use Sam\Core\Request;
 use Sam\Core\Response;
 use Sam\Dominio\Acesso;
 use Sam\Dominio\Boletim;
+use Sam\Dominio\Etapas;
 
 /** Boletim, frequência detalhada, histórico e mapa de notas da turma. */
 final class BoletimController
@@ -62,7 +63,7 @@ final class BoletimController
     {
         $aluno = Acesso::alunoAlvo($req);
         $linhas = Db::select(
-            'SELECT ano, turma_nome AS turma, disciplina_nome AS disciplina, media_final, frequencia, carga_horaria, situacao
+            'SELECT ano, turma_nome AS turma, disciplina_nome AS disciplina, forma_avaliacao, media_final, conceito_final, frequencia, carga_horaria, situacao
                FROM resultados_finais WHERE escola_id = ? AND aluno_id = ? ORDER BY ano DESC, disciplina_nome',
             [Context::escolaId(), $aluno['id']]
         );
@@ -105,6 +106,7 @@ final class BoletimController
         $ano = Diario::anoDaOferta($oferta);
         $periodos = Db::table('periodos')->where('ano_letivo_id', $ano['id'])->orderBy('ordem')->get();
         $escola = Context::escolaId();
+        $etapa = Etapas::daTurma((int) $oferta['turma_id']);
 
         $linhas = Db::select(
             "SELECT b.*, a.nome FROM vw_boletim b JOIN alunos a ON a.id = b.aluno_id
@@ -116,11 +118,15 @@ final class BoletimController
             $medias[$m['aluno_id']][$m['periodo_id']] = (float) $m['media'];
         }
         return Response::data([
-            'regras' => ['nota_maxima' => (float) $ano['nota_maxima'], 'media_aprovacao' => (float) $ano['media_aprovacao'], 'frequencia_minima' => (float) $ano['frequencia_minima']],
+            'regras' => Etapas::regras($etapa),
             'periodos' => array_map(fn ($p) => ['id' => (int) $p['id'], 'nome' => $p['nome'], 'fechado' => (bool) $p['fechado']], $periodos),
             'alunos' => array_map(fn ($l) => ['aluno_id' => (int) $l['aluno_id'], 'nome' => $l['nome']]
-                + Boletim::linha($l)
-                + ['periodos' => array_map(fn ($p) => ['periodo_id' => (int) $p['id'], 'media' => $medias[$l['aluno_id']][$p['id']] ?? null], $periodos)], $linhas),
+                + Boletim::linha($l, $etapa)
+                + ['periodos' => array_map(fn ($p) => [
+                    'periodo_id' => (int) $p['id'],
+                    'media' => $medias[$l['aluno_id']][$p['id']] ?? null,
+                    'conceito' => Etapas::conceitoDe($medias[$l['aluno_id']][$p['id']] ?? null, $etapa),
+                ], $periodos)], $linhas),
         ]);
     }
 }

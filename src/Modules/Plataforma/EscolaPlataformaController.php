@@ -13,6 +13,7 @@ use Sam\Core\Request;
 use Sam\Core\Response;
 use Sam\Core\Saida;
 use Sam\Core\Validator;
+use Sam\Dominio\Etapas;
 use Sam\Dominio\Pessoas;
 
 /** Onboarding de escolas (tenants). Só o superadmin da plataforma acessa. */
@@ -69,6 +70,7 @@ final class EscolaPlataformaController
 
         $escola = Db::transacao(function () use ($d, $diretor) {
             $id = Db::inserir('escolas', $d + ['created_at' => Db::agora()]);
+            Etapas::criarPadroes($id);
             $usuario = Context::usuario();
             Context::definir($usuario, $id, null, Context::tokenId());
             Pessoas::vincularUsuario($diretor, Papel::DIRETOR);

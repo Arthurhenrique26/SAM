@@ -13,6 +13,9 @@ use Sam\Core\HttpException;
  * vw_media_periodo, vw_boletim e vw_frequencia (migration 0006): a regra de
  * cálculo existe num lugar só, no banco. Aqui só se monta a resposta.
  * Antes a média vinha do navegador e o critério era 5 numa tela e 7 em outra.
+ *
+ * As regras vêm da etapa da turma: em "conceito" cada média também sai como
+ * conceito (A..E); em "parecer" não há média, e o boletim traz os pareceres.
  */
 final class Boletim
 {
@@ -37,6 +40,7 @@ final class Boletim
         $matricula = self::matricula($alunoId, (int) $ano['id'])
             ?? throw HttpException::naoEncontrado("O aluno não tem matrícula em {$ano['ano']}.");
         $turma = Db::table('turmas')->findOrFail((int) $matricula['turma_id']);
+        $etapa = Etapas::daTurma((int) $turma['id']);
         $periodos = Db::table('periodos')->where('ano_letivo_id', $ano['id'])->orderBy('ordem')->get();
         $escola = Context::escolaId();
 
@@ -55,11 +59,20 @@ final class Boletim
                 $medias[$m['oferta_id']][$m['periodo_id']] = (float) $m['media'];
             }
             $avaliacoes = Db::select(
-                "SELECT av.id, av.oferta_id, av.periodo_id, av.titulo, av.tipo, av.peso, av.nota_maxima, av.data, n.valor
+                "SELECT av.id, av.oferta_id, av.periodo_id, av.titulo, av.tipo, av.peso, av.nota_maxima, av.data, n.valor, n.conceito
                    FROM avaliacoes av LEFT JOIN notas n ON n.avaliacao_id = av.id AND n.aluno_id = ?
                   WHERE av.escola_id = ? AND av.oferta_id IN ({$in}) ORDER BY av.data, av.id",
                 [$alunoId, $escola, ...$ofertaIds]
             );
+        }
+
+        // Pareceres do aluno: por disciplina (oferta) e gerais da turma (oferta NULL).
+        $pareceres = [];
+        foreach (Db::select(
+            'SELECT periodo_id, oferta_id, texto, updated_at, created_at FROM pareceres WHERE escola_id = ? AND matricula_id = ?',
+            [$escola, $matricula['id']]
+        ) as $p) {
+            $pareceres[(int) ($p['oferta_id'] ?? 0)][(int) $p['periodo_id']] = $p['texto'];
         }
 
         $disciplinas = [];
@@ -72,6 +85,8 @@ final class Boletim
                     'periodo_id' => (int) $p['id'],
                     'periodo' => $p['nome'],
                     'media' => $medias[$l['oferta_id']][$p['id']] ?? null,
+                    'conceito' => Etapas::conceitoDe($medias[$l['oferta_id']][$p['id']] ?? null, $etapa),
+                    'parecer' => $pareceres[(int) $l['oferta_id']][(int) $p['id']] ?? null,
                     'avaliacoes' => array_values(array_map(fn ($a) => [
                         'id' => (int) $a['id'],
                         'titulo' => $a['titulo'],
@@ -80,12 +95,13 @@ final class Boletim
                         'nota_maxima' => (float) $a['nota_maxima'],
                         'data' => $a['data'],
                         'nota' => $a['valor'] !== null ? (float) $a['valor'] : null,
+                        'conceito' => $a['conceito'],
                     ], array_filter($avaliacoes, fn ($a) => (int) $a['oferta_id'] === (int) $l['oferta_id'] && (int) $a['periodo_id'] === (int) $p['id']))),
                 ];
             }
             $aulas += (int) $l['aulas'];
             $faltas += (int) $l['faltas'];
-            $disciplinas[] = self::linha($l) + ['periodos' => $porPeriodo];
+            $disciplinas[] = self::linha($l, $etapa) + ['periodos' => $porPeriodo];
         }
 
         $mediasFinais = array_filter(array_column($disciplinas, 'media_final'), fn ($m) => $m !== null);
@@ -95,26 +111,34 @@ final class Boletim
             'matricula_id' => (int) $matricula['id'],
             'ano_letivo' => ['id' => (int) $ano['id'], 'ano' => (int) $ano['ano'], 'status' => $ano['status']],
             'turma' => ['id' => (int) $turma['id'], 'nome' => $turma['nome'], 'serie' => $turma['serie'], 'turno' => $turma['turno']],
-            'regras' => ['nota_maxima' => (float) $ano['nota_maxima'], 'media_aprovacao' => (float) $ano['media_aprovacao'], 'frequencia_minima' => (float) $ano['frequencia_minima']],
-            'periodos' => array_map(fn ($p) => ['id' => (int) $p['id'], 'nome' => $p['nome'], 'fechado' => (bool) $p['fechado']], $periodos),
+            'regras' => Etapas::regras($etapa),
+            'periodos' => array_map(fn ($p) => [
+                'id' => (int) $p['id'],
+                'nome' => $p['nome'],
+                'fechado' => (bool) $p['fechado'],
+                'parecer_geral' => $pareceres[0][(int) $p['id']] ?? null,
+            ], $periodos),
             'disciplinas' => $disciplinas,
             'resumo' => [
-                'media_geral' => $mediasFinais ? round(array_sum($mediasFinais) / count($mediasFinais), 2) : null,
+                'media_geral' => $mediaGeral = ($mediasFinais ? round(array_sum($mediasFinais) / count($mediasFinais), 2) : null),
+                'conceito_geral' => Etapas::conceitoDe($mediaGeral, $etapa),
                 'frequencia_geral' => $aulas > 0 ? round(($aulas - $faltas) / $aulas * 100, 2) : null,
                 'situacao' => self::situacaoGeral(array_column($disciplinas, 'situacao'), $final),
             ],
         ];
     }
 
-    /** Formata uma linha de vw_boletim. */
-    public static function linha(array $l): array
+    /** Formata uma linha de vw_boletim (com a etapa, converte a média em conceito). */
+    public static function linha(array $l, ?array $etapa = null): array
     {
+        $media = $l['media_final'] !== null ? (float) $l['media_final'] : null;
         return [
             'oferta_id' => (int) $l['oferta_id'],
             'disciplina' => $l['disciplina'],
             'professor' => $l['professor'] ?? null,
             'carga_horaria' => $l['carga_horaria'] !== null ? (int) $l['carga_horaria'] : null,
-            'media_final' => $l['media_final'] !== null ? (float) $l['media_final'] : null,
+            'media_final' => $media,
+            'conceito_final' => $etapa ? Etapas::conceitoDe($media, $etapa) : null,
             'aulas' => (int) $l['aulas'],
             'faltas' => (int) $l['faltas'],
             'faltas_justificadas' => (int) $l['faltas_justificadas'],
@@ -160,13 +184,29 @@ final class Boletim
             // Foto do boletim direto da visão (já com situação final).
             Db::executar(
                 "INSERT INTO resultados_finais (escola_id, aluno_id, matricula_id, ano_letivo_id, oferta_id, ano, turma_nome, disciplina_nome,
-                                                media_final, frequencia, carga_horaria, situacao, consolidado_em)
+                                                forma_avaliacao, media_final, frequencia, carga_horaria, situacao, consolidado_em)
                  SELECT b.escola_id, b.aluno_id, b.matricula_id, b.ano_letivo_id, b.oferta_id, ?, t.nome, b.disciplina,
-                        b.media_final, b.frequencia, b.carga_horaria, b.situacao, ?
+                        b.forma_avaliacao, b.media_final, b.frequencia, b.carga_horaria, b.situacao, ?
                    FROM vw_boletim b JOIN turmas t ON t.id = b.turma_id
                   WHERE b.escola_id = ? AND b.ano_letivo_id = ? AND b.status_matricula = 'ativa'",
                 [$ano['ano'], $agora, $escola, $anoLetivoId]
             );
+            // Etapas por conceito: o conceito final também fica na foto do histórico.
+            foreach (Db::select(
+                "SELECT DISTINCT e.* FROM turmas t JOIN etapas e ON e.id = t.etapa_id
+                  WHERE t.escola_id = ? AND t.ano_letivo_id = ? AND e.forma_avaliacao = 'conceito'",
+                [$escola, $anoLetivoId]
+            ) as $etapa) {
+                $linhas = Db::select(
+                    'SELECT r.id, r.media_final FROM resultados_finais r JOIN matriculas m ON m.id = r.matricula_id JOIN turmas t ON t.id = m.turma_id
+                      WHERE r.escola_id = ? AND r.ano_letivo_id = ? AND t.etapa_id = ?',
+                    [$escola, $anoLetivoId, $etapa['id']]
+                );
+                foreach ($linhas as $r) {
+                    $conceito = Etapas::conceitoDe($r['media_final'] !== null ? (float) $r['media_final'] : null, $etapa);
+                    Db::executar('UPDATE resultados_finais SET conceito_final = ? WHERE id = ?', [$conceito, $r['id']]);
+                }
+            }
             $resumo = Db::first(
                 "SELECT COUNT(DISTINCT matricula_id) AS matriculas,
                         COUNT(DISTINCT CASE WHEN situacao LIKE 'reprovado%' THEN matricula_id END) AS reprovados

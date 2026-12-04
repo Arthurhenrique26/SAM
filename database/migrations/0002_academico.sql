@@ -2,7 +2,8 @@
 -- Estrutura acadêmica, pessoas e matrículas.
 -- =====================================================================
 
--- Ano letivo com as regras de avaliação (antes: média 5 numa tela e 7 em outra).
+-- Ano letivo: calendário (períodos) e janela de rematrícula. As regras de
+-- avaliação ficam na ETAPA da turma (fundamental e médio avaliam diferente).
 CREATE TABLE anos_letivos (
     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     escola_id BIGINT UNSIGNED NOT NULL,
@@ -10,9 +11,6 @@ CREATE TABLE anos_letivos (
     descricao VARCHAR(100) NULL,
     inicio DATE NOT NULL,
     fim DATE NOT NULL,
-    nota_maxima DECIMAL(6,2) NOT NULL DEFAULT 10.00,
-    media_aprovacao DECIMAL(6,2) NOT NULL DEFAULT 6.00,
-    frequencia_minima DECIMAL(5,2) NOT NULL DEFAULT 75.00 COMMENT 'percentual',
     rematricula_inicio DATE NULL,
     rematricula_fim DATE NULL,
     status ENUM('planejamento','em_andamento','encerrado') NOT NULL DEFAULT 'planejamento',
@@ -22,8 +20,6 @@ CREATE TABLE anos_letivos (
     UNIQUE KEY uq_ano_letivo (escola_id, ano),
     UNIQUE KEY uq_anos_escola (escola_id, id),
     CONSTRAINT ck_anos_datas CHECK (inicio < fim),
-    CONSTRAINT ck_anos_media CHECK (media_aprovacao <= nota_maxima),
-    CONSTRAINT ck_anos_freq CHECK (frequencia_minima BETWEEN 0 AND 100),
     CONSTRAINT fk_anos_escola FOREIGN KEY (escola_id) REFERENCES escolas (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -94,11 +90,42 @@ CREATE TABLE curso_disciplinas (
     CONSTRAINT fk_matriz_disciplina FOREIGN KEY (escola_id, disciplina_id) REFERENCES disciplinas (escola_id, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- Turma de um ano letivo. Alunos entram por matrícula (antes: turma.aluno_id).
+-- Etapa de ensino e sua forma de avaliar. Uma escola pode ter infantil,
+-- fundamental I e II e médio ao mesmo tempo, cada um com suas regras:
+--   nota     = notas numéricas, média ponderada (fundamental II, médio)
+--   conceito = o professor lança conceitos (A..E); a média é calculada pelo
+--              "valor" de cada conceito e convertida de volta pelo "minimo"
+--   parecer  = parecer descritivo por período, sem nota; aprovação só por
+--              frequência (educação infantil, progressão continuada)
+CREATE TABLE etapas (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    escola_id BIGINT UNSIGNED NOT NULL,
+    nome VARCHAR(80) NOT NULL,
+    nivel ENUM('infantil','fundamental_1','fundamental_2','medio','tecnico','outro') NOT NULL,
+    forma_avaliacao ENUM('nota','conceito','parecer') NOT NULL DEFAULT 'nota',
+    nota_maxima DECIMAL(6,2) NOT NULL DEFAULT 10.00,
+    media_aprovacao DECIMAL(6,2) NOT NULL DEFAULT 6.00,
+    frequencia_minima DECIMAL(5,2) NOT NULL DEFAULT 75.00 COMMENT 'percentual (LDB: 75; infantil: 60)',
+    conceitos JSON NULL COMMENT '[{"codigo":"A","descricao":"Excelente","valor":10,"minimo":9}, ...]',
+    ordem TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    ativo TINYINT(1) NOT NULL DEFAULT 1,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NULL ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_etapa_nome (escola_id, nome),
+    UNIQUE KEY uq_etapas_escola (escola_id, id),
+    CONSTRAINT ck_etapas_max CHECK (nota_maxima > 0),
+    CONSTRAINT ck_etapas_media CHECK (media_aprovacao <= nota_maxima),
+    CONSTRAINT ck_etapas_freq CHECK (frequencia_minima BETWEEN 0 AND 100),
+    CONSTRAINT ck_etapas_conceitos CHECK (forma_avaliacao <> 'conceito' OR conceitos IS NOT NULL),
+    CONSTRAINT fk_etapas_escola FOREIGN KEY (escola_id) REFERENCES escolas (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Turma de um ano letivo, numa etapa. Alunos entram por matrícula (antes: turma.aluno_id).
 CREATE TABLE turmas (
     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     escola_id BIGINT UNSIGNED NOT NULL,
     ano_letivo_id BIGINT UNSIGNED NOT NULL,
+    etapa_id BIGINT UNSIGNED NOT NULL,
     curso_id BIGINT UNSIGNED NULL,
     nome VARCHAR(60) NOT NULL,
     serie VARCHAR(30) NULL,
@@ -111,6 +138,7 @@ CREATE TABLE turmas (
     UNIQUE KEY uq_turma_nome (escola_id, ano_letivo_id, nome),
     UNIQUE KEY uq_turmas_escola (escola_id, id),
     CONSTRAINT fk_turmas_ano FOREIGN KEY (escola_id, ano_letivo_id) REFERENCES anos_letivos (escola_id, id),
+    CONSTRAINT fk_turmas_etapa FOREIGN KEY (escola_id, etapa_id) REFERENCES etapas (escola_id, id),
     CONSTRAINT fk_turmas_curso FOREIGN KEY (escola_id, curso_id) REFERENCES cursos (escola_id, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 

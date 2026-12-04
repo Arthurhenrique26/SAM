@@ -7,7 +7,13 @@ Princípio: **o back faz o trabalho, o front só mostra**. Cálculos, regras, pr
 - Nuvem: container para Cloud Run, Cloud SQL, Cloud Storage, logs no Cloud Logging e push via FCM ([deploy-gcp.md](deploy-gcp.md)).
 - Segurança: auditoria completa com as correções aplicadas (abaixo) e 45 testes automatizados.
 
-## Fase 2: ensino fundamental e médio na mesma escola
+## Fase 2: ensino fundamental e médio na mesma escola (em andamento)
+- **Feito:**
+  - etapas de ensino com regras próprias;
+  - avaliação por nota, conceito ou parecer descritivo;
+  - professor polivalente;
+  - histórico com conceito;
+  - regras congeladas por gatilho.
 - **Etapas de ensino:** educação infantil, fundamental I, fundamental II, médio e técnico. Cada uma tem sua **forma de avaliar**:
   - nota numérica, conceito (A–E ou "atingiu/não atingiu") ou parecer descritivo (comum no fundamental I);
   - regras por etapa: média, frequência, recuperação e progressão parcial.

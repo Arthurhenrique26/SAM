@@ -290,8 +290,10 @@ function seed(): void
         $ano = (int) date('Y');
         $anoId = Db::inserir('anos_letivos', [
             'escola_id' => $e, 'ano' => $ano, 'inicio' => "{$ano}-02-01", 'fim' => "{$ano}-12-20",
-            'status' => 'em_andamento', 'nota_maxima' => 10, 'media_aprovacao' => 6, 'frequencia_minima' => 75,
+            'status' => 'em_andamento',
         ]);
+        Sam\Dominio\Etapas::criarPadroes($e);
+        $etapaMedio = (int) Db::valor("SELECT id FROM etapas WHERE escola_id = ? AND nivel = 'medio'", [$e]);
         Db::inserir('anos_letivos', [
             'escola_id' => $e, 'ano' => $ano + 1, 'inicio' => ($ano + 1) . '-02-01', 'fim' => ($ano + 1) . '-12-20',
             'status' => 'planejamento', 'rematricula_inicio' => date('Y-m-d', strtotime('-7 days')), 'rematricula_fim' => date('Y-m-d', strtotime('+30 days')),
@@ -312,7 +314,7 @@ function seed(): void
             $disciplinas[] = [$id, $prof];
         }
         $turma = Db::inserir('turmas', [
-            'escola_id' => $e, 'ano_letivo_id' => $anoId, 'curso_id' => $curso, 'nome' => '1º A', 'serie' => '1º ano', 'turno' => 'manha', 'sala' => '101', 'capacidade' => 35,
+            'escola_id' => $e, 'ano_letivo_id' => $anoId, 'etapa_id' => $etapaMedio, 'curso_id' => $curso, 'nome' => '1º A', 'serie' => '1º ano', 'turno' => 'manha', 'sala' => '101', 'capacidade' => 35,
         ]);
         $ofertas = [];
         foreach ($disciplinas as $i => [$disc, $prof]) {

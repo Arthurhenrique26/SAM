@@ -61,6 +61,17 @@ function login(string $email, string $senha = 'Senha@123', ?string $escola = nul
     return $j['data']['token'];
 }
 
+/** Id da etapa padrão da escola demo pelo nível. */
+function etapa(string $nivel): int
+{
+    return (int) Db::valor('SELECT id FROM etapas WHERE escola_id = 1 AND nivel = ?', [$nivel]);
+}
+
+function professor2(): int
+{
+    return (int) Db::valor("SELECT id FROM usuarios WHERE email = 'professor2@demo.local'");
+}
+
 function teste(string $nome, callable $fn): void
 {
     global $falhas, $total;
@@ -164,7 +175,11 @@ teste('diretor da escola B não vê alunos da escola demo', function () use (&$t
 });
 teste('escola B não matricula aluno da escola demo em turma própria (FK composta)', function () use (&$tDirB) {
     $ano = status(201, api('POST', '/anos-letivos', ['ano' => (int) date('Y'), 'inicio' => date('Y') . '-02-01', 'fim' => date('Y') . '-12-20'], $tDirB));
-    $turma = status(201, api('POST', '/turmas', ['ano_letivo_id' => $ano['id'], 'nome' => 'B1', 'turno' => 'tarde'], $tDirB));
+    $etapas = status(200, api('GET', '/etapas', [], $tDirB));
+    eq(4, count($etapas), 'escola nova nasce com as 4 etapas padrão');
+    $turma = status(201, api('POST', '/turmas', ['ano_letivo_id' => $ano['id'], 'etapa_id' => $etapas[3]['id'], 'nome' => 'B1', 'turno' => 'tarde'], $tDirB));
+    // etapa de outra escola é recusada
+    status(422, api('POST', '/turmas', ['ano_letivo_id' => $ano['id'], 'etapa_id' => 1, 'nome' => 'B2', 'turno' => 'tarde'], $tDirB));
     [$s] = api('POST', '/matriculas', ['aluno_id' => 1, 'turma_id' => $turma['id']], $tDirB);
     if ($s < 400 || $s >= 500) {
         throw new RuntimeException("esperado 4xx, obtido {$s}");
@@ -247,6 +262,64 @@ teste('período fechado bloqueia nota, aula e chamada (422 periodo_fechado)', fu
     status(200, api('PUT', '/avaliacoes/1/notas', ['notas' => [['aluno_id' => 1, 'valor' => 9]]], $tProf));
 });
 
+echo "Etapas de ensino e formas de avaliar\n";
+teste('fundamental anos iniciais: professor lança conceito, boletim mostra conceito', function () use ($tDiretor, $tProf2) {
+    $turma = status(201, api('POST', '/turmas', ['ano_letivo_id' => 1, 'etapa_id' => etapa('fundamental_1'), 'nome' => '1º ano EF', 'turno' => 'tarde'], $tDiretor));
+    // professora polivalente: duas disciplinas na mesma turma
+    $of1 = status(201, api('POST', "/turmas/{$turma['id']}/ofertas", ['disciplina_id' => 1, 'professor_id' => professor2()], $tDiretor));
+    status(201, api('POST', "/turmas/{$turma['id']}/ofertas", ['disciplina_id' => 2, 'professor_id' => professor2()], $tDiretor));
+    $aluno = status(201, api('POST', '/alunos', ['nome' => 'Davi Rocha', 'data_nascimento' => (date('Y') - 6) . '-05-05', 'turma_id' => $turma['id']], $tDiretor));
+    $av1 = status(201, api('POST', "/ofertas/{$of1['id']}/avaliacoes", ['periodo_id' => 1, 'titulo' => 'Leitura', 'nota_maxima' => 50, 'data' => date('Y') . '-03-10'], $tProf2));
+    eq(10.0, $av1['nota_maxima'], 'conceito usa a escala da etapa');
+    $av2 = status(201, api('POST', "/ofertas/{$of1['id']}/avaliacoes", ['periodo_id' => 1, 'titulo' => 'Escrita', 'data' => date('Y') . '-03-20'], $tProf2));
+    [$s] = api('PUT', "/avaliacoes/{$av1['id']}/notas", ['notas' => [['aluno_id' => $aluno['id'], 'conceito' => 'Z']]], $tProf2);
+    eq(422, $s, 'conceito fora da escala');
+    $planilha = status(200, api('PUT', "/avaliacoes/{$av1['id']}/notas", ['notas' => [['aluno_id' => $aluno['id'], 'conceito' => 'a', 'valor' => 3]]], $tProf2));
+    eq('A', $planilha['alunos'][0]['conceito']);
+    eq(10.0, $planilha['alunos'][0]['valor'], 'valor vem da escala, não do que foi enviado');
+    status(200, api('PUT', "/avaliacoes/{$av2['id']}/notas", ['notas' => [['aluno_id' => $aluno['id'], 'conceito' => 'C']]], $tProf2));
+    $b = status(200, api('GET', '/boletim', [], $tDiretor, ['aluno_id' => $aluno['id']]));
+    eq('conceito', $b['regras']['forma_avaliacao']);
+    $mat = array_values(array_filter($b['disciplinas'], fn ($d) => $d['oferta_id'] === $of1['id']))[0];
+    eq(8.0, $mat['media_final'], 'média de A (10) e C (6)');
+    eq('B', $mat['conceito_final'], 'média 8 = B (mínimo 7)');
+    eq('B', $mat['periodos'][0]['conceito']);
+    [, $j] = api('PATCH', "/turmas/{$turma['id']}", ['etapa_id' => etapa('medio')], $tDiretor);
+    eq('etapa_em_uso', $j['erro']['codigo'] ?? null, 'troca de etapa com avaliações');
+});
+teste('educação infantil: sem notas, parecer por período, aprovação só por frequência', function () use ($tDiretor, $tProf2) {
+    $turma = status(201, api('POST', '/turmas', ['ano_letivo_id' => 1, 'etapa_id' => etapa('infantil'), 'nome' => 'Infantil II', 'turno' => 'manha'], $tDiretor));
+    $of = status(201, api('POST', "/turmas/{$turma['id']}/ofertas", ['disciplina_id' => 3, 'professor_id' => professor2()], $tDiretor));
+    $aluno = status(201, api('POST', '/alunos', ['nome' => 'Lia Prado', 'data_nascimento' => (date('Y') - 4) . '-02-02', 'turma_id' => $turma['id']], $tDiretor));
+    [, $j] = api('POST', "/ofertas/{$of['id']}/avaliacoes", ['periodo_id' => 1, 'titulo' => 'Prova'], $tProf2);
+    eq('etapa_por_parecer', $j['erro']['codigo'] ?? null);
+    $texto = 'Participa das rodas de conversa e reconhece as cores primárias.';
+    $p = status(200, api('PUT', "/turmas/{$turma['id']}/pareceres", ['periodo_id' => 1, 'pareceres' => [['aluno_id' => $aluno['id'], 'texto' => $texto]]], $tProf2));
+    eq($texto, $p['alunos'][0]['texto']);
+    status(200, api('PUT', "/turmas/{$turma['id']}/pareceres", ['periodo_id' => 1, 'oferta_id' => $of['id'], 'pareceres' => [['aluno_id' => $aluno['id'], 'texto' => 'Explora materiais com curiosidade.']]], $tProf2));
+    $b = status(200, api('GET', '/boletim', [], $tDiretor, ['aluno_id' => $aluno['id']]));
+    eq('parecer', $b['regras']['forma_avaliacao']);
+    eq(60.0, $b['regras']['frequencia_minima']);
+    eq($texto, $b['periodos'][0]['parecer_geral']);
+    eq('Explora materiais com curiosidade.', $b['disciplinas'][0]['periodos'][0]['parecer']);
+    eq(null, $b['disciplinas'][0]['media_final']);
+    // professor de outra turma não escreve; aluno não lê a planilha da turma
+    status(403, api('PUT', "/turmas/{$turma['id']}/pareceres", ['periodo_id' => 1, 'pareceres' => [['aluno_id' => $aluno['id'], 'texto' => 'x']]], login('professor@demo.local')));
+    status(403, api('GET', "/turmas/{$turma['id']}/pareceres", [], login('aluno@demo.local'), ['periodo_id' => 1]));
+});
+teste('etapa por conceito exige escala coerente', function () use ($tDiretor) {
+    status(422, api('POST', '/etapas', ['nome' => 'Técnico', 'nivel' => 'tecnico', 'forma_avaliacao' => 'conceito', 'conceitos' => [
+        ['codigo' => 'S', 'descricao' => 'Suficiente', 'valor' => 10, 'minimo' => 6],
+        ['codigo' => 'S', 'descricao' => 'Repetido', 'valor' => 3, 'minimo' => 2],
+    ]], $tDiretor));
+    $e = status(201, api('POST', '/etapas', ['nome' => 'Técnico', 'nivel' => 'tecnico', 'forma_avaliacao' => 'conceito', 'media_aprovacao' => 6, 'conceitos' => [
+        ['codigo' => 'S', 'descricao' => 'Suficiente', 'valor' => 10, 'minimo' => 6],
+        ['codigo' => 'I', 'descricao' => 'Insuficiente', 'valor' => 3, 'minimo' => 0],
+    ]], $tDiretor));
+    eq(['S', 'I'], array_column($e['conceitos'], 'codigo'));
+    status(204, api('DELETE', "/etapas/{$e['id']}", [], $tDiretor));
+});
+
 echo "Enquetes\n";
 teste('enquete: uma resposta por pessoa; resultados agregados', function () use ($tDiretor, $tAluno, $tAluno2) {
     $e = status(201, api('POST', '/enquetes', [
@@ -282,7 +355,7 @@ teste('aluno pede declaração; secretaria defere; código valida publicamente',
 });
 teste('rematrícula: dentro da janela cria matrícula no ano seguinte ao deferir', function () use ($tResp, $tSec, $tDiretor) {
     $anoSeguinte = (int) Db::valor("SELECT id FROM anos_letivos WHERE escola_id = 1 AND status = 'planejamento'");
-    $turma = status(201, api('POST', '/turmas', ['ano_letivo_id' => $anoSeguinte, 'nome' => '2º A', 'turno' => 'manha'], $tDiretor));
+    $turma = status(201, api('POST', '/turmas', ['ano_letivo_id' => $anoSeguinte, 'etapa_id' => etapa('medio'), 'nome' => '2º A', 'turno' => 'manha'], $tDiretor));
     $s = status(201, api('POST', '/solicitacoes', ['tipo' => 'rematricula'], $tResp));
     status(409, api('POST', '/solicitacoes', ['tipo' => 'rematricula'], $tResp));
     status(200, api('POST', "/solicitacoes/{$s['id']}/atender", ['acao' => 'deferir', 'turma_id' => $turma['id']], $tSec));
@@ -370,11 +443,11 @@ teste('convite de uma escola não apaga o convite pendente de outra', function (
     status(201, api('POST', '/usuarios', ['nome' => 'Nova Pessoa', 'email' => 'nova@x.local', 'papel' => 'secretaria'], $tDiretor));
     eq(2, (int) Db::valor("SELECT COUNT(*) FROM tokens t JOIN usuarios u ON u.id = t.usuario_id WHERE u.email = 'nova@x.local' AND t.tipo = 'convite' AND t.usado_em IS NULL"));
 });
-teste('regras de avaliação congelam depois de lançadas notas (422 regras_congeladas)', function () use ($tDiretor) {
-    [$s, $j] = api('PATCH', '/anos-letivos/1', ['nota_maxima' => 100], $tDiretor);
+teste('regras da etapa congelam depois de lançadas notas (422 regras_congeladas)', function () use ($tDiretor) {
+    [$s, $j] = api('PATCH', '/etapas/' . etapa('medio'), ['nota_maxima' => 100], $tDiretor);
     eq(422, $s);
     eq('regras_congeladas', $j['erro']['codigo']);
-    status(200, api('PATCH', '/anos-letivos/1', ['descricao' => 'Ano letivo regular'], $tDiretor), 'outros campos continuam editáveis');
+    status(200, api('PATCH', '/etapas/' . etapa('medio'), ['nome' => 'Ensino Médio Regular'], $tDiretor), 'nome continua editável');
 });
 teste('e-mails enviados não ficam guardados na fila (links de convite/senha)', function () {
     Fila::processar(500);
@@ -414,7 +487,10 @@ teste('encerrar ano grava resultados finais e conclui matrículas', function () 
         status(200, api('POST', "/periodos/{$p['id']}/fechar", [], $tDiretor));
     }
     status(200, api('POST', "/anos-letivos/{$anoId}/encerrar", [], $tDiretor));
-    eq(9, (int) Db::valor('SELECT COUNT(*) FROM resultados_finais WHERE ano_letivo_id = ?', [$anoId]));
+    // 3 alunos x 3 disciplinas (médio) + Davi x 2 (fundamental, conceito) + Lia x 1 (infantil, parecer)
+    eq(12, (int) Db::valor('SELECT COUNT(*) FROM resultados_finais WHERE ano_letivo_id = ?', [$anoId]));
+    eq('B', Db::valor("SELECT r.conceito_final FROM resultados_finais r JOIN alunos a ON a.id = r.aluno_id WHERE a.nome = 'Davi Rocha' AND r.media_final IS NOT NULL"));
+    eq(['parecer', 'aprovado'], array_values(Db::first("SELECT r.forma_avaliacao, r.situacao FROM resultados_finais r JOIN alunos a ON a.id = r.aluno_id WHERE a.nome = 'Lia Prado'")));
     eq('aprovado', Db::valor("SELECT situacao FROM resultados_finais WHERE aluno_id = 3 LIMIT 1"));
     eq(0, (int) Db::valor("SELECT COUNT(*) FROM matriculas WHERE ano_letivo_id = ? AND status = 'ativa'", [$anoId]));
 });

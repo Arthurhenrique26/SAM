@@ -64,6 +64,7 @@ CREATE TABLE notas (
     avaliacao_id BIGINT UNSIGNED NOT NULL,
     aluno_id BIGINT UNSIGNED NOT NULL,
     valor DECIMAL(6,2) NOT NULL,
+    conceito VARCHAR(5) NULL COMMENT 'etapa por conceito: o que o professor lançou (valor = valor do conceito)',
     observacao VARCHAR(255) NULL,
     lancado_por BIGINT UNSIGNED NOT NULL,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -87,7 +88,9 @@ CREATE TABLE resultados_finais (
     ano SMALLINT UNSIGNED NOT NULL,
     turma_nome VARCHAR(60) NOT NULL,
     disciplina_nome VARCHAR(120) NOT NULL,
+    forma_avaliacao ENUM('nota','conceito','parecer') NOT NULL DEFAULT 'nota',
     media_final DECIMAL(6,2) NULL,
+    conceito_final VARCHAR(5) NULL,
     frequencia DECIMAL(5,2) NULL,
     carga_horaria INT UNSIGNED NULL,
     situacao ENUM('aprovado','reprovado_nota','reprovado_frequencia','sem_avaliacao') NOT NULL,
@@ -96,4 +99,24 @@ CREATE TABLE resultados_finais (
     KEY ix_resultados_aluno (escola_id, aluno_id),
     CONSTRAINT fk_resultados_aluno FOREIGN KEY (escola_id, aluno_id) REFERENCES alunos (escola_id, id),
     CONSTRAINT fk_resultados_matricula FOREIGN KEY (escola_id, matricula_id) REFERENCES matriculas (escola_id, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Parecer descritivo (etapas com forma "parecer", e complemento opcional nas
+-- demais): por matrícula e período; oferta_id NULL = parecer geral da turma.
+CREATE TABLE pareceres (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    escola_id BIGINT UNSIGNED NOT NULL,
+    matricula_id BIGINT UNSIGNED NOT NULL,
+    periodo_id BIGINT UNSIGNED NOT NULL,
+    oferta_id BIGINT UNSIGNED NULL,
+    texto TEXT NOT NULL,
+    autor_id BIGINT UNSIGNED NOT NULL,
+    chave VARCHAR(70) GENERATED ALWAYS AS (CONCAT(matricula_id, '-', periodo_id, '-', COALESCE(oferta_id, 0))) STORED,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NULL ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_parecer (chave),
+    KEY ix_pareceres_matricula (escola_id, matricula_id),
+    CONSTRAINT fk_pareceres_matricula FOREIGN KEY (escola_id, matricula_id) REFERENCES matriculas (escola_id, id) ON DELETE CASCADE,
+    CONSTRAINT fk_pareceres_periodo FOREIGN KEY (escola_id, periodo_id) REFERENCES periodos (escola_id, id),
+    CONSTRAINT fk_pareceres_oferta FOREIGN KEY (escola_id, oferta_id) REFERENCES ofertas (escola_id, id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

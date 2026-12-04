@@ -46,6 +46,23 @@ BEGIN
     CALL sp_exigir_periodo_aberto(OLD.periodo_id);
 END$$
 
+-- ---------- Pareceres ----------
+CREATE TRIGGER trg_pareceres_bi BEFORE INSERT ON pareceres FOR EACH ROW
+BEGIN
+    CALL sp_exigir_periodo_aberto(NEW.periodo_id);
+END$$
+
+CREATE TRIGGER trg_pareceres_bu BEFORE UPDATE ON pareceres FOR EACH ROW
+BEGIN
+    CALL sp_exigir_periodo_aberto(OLD.periodo_id);
+    CALL sp_exigir_periodo_aberto(NEW.periodo_id);
+END$$
+
+CREATE TRIGGER trg_pareceres_bd BEFORE DELETE ON pareceres FOR EACH ROW
+BEGIN
+    CALL sp_exigir_periodo_aberto(OLD.periodo_id);
+END$$
+
 -- ---------- Notas ----------
 CREATE TRIGGER trg_notas_bi BEFORE INSERT ON notas FOR EACH ROW
 BEGIN

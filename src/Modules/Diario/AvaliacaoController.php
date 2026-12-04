@@ -13,12 +13,18 @@ use Sam\Core\Response;
 use Sam\Core\Saida;
 use Sam\Core\Validator;
 use Sam\Dominio\Acesso;
+use Sam\Dominio\Etapas;
 use Sam\Dominio\Notificador;
 
 /**
  * Avaliações e notas. Corrige o notas.php antigo: sem login, insert sem
  * disciplina/turma, média calculada no navegador. Agora o professor só lança
  * na própria oferta, com período aberto, e o valor é validado pela nota máxima.
+ *
+ * A forma de avaliar vem da etapa da turma: "nota" (valor numérico),
+ * "conceito" (o professor lança o código, ex.: "B"; o sistema guarda também o
+ * valor numérico do conceito para calcular a média) ou "parecer" (sem
+ * avaliações com nota: usa /pareceres).
  */
 final class AvaliacaoController
 {
@@ -47,7 +53,12 @@ final class AvaliacaoController
         ]);
         $periodo = Diario::periodoDaOferta($oferta, $d['periodo_id']);
         Diario::exigirAberto($periodo);
-        $d['nota_maxima'] ??= (float) Diario::anoDaOferta($oferta)['nota_maxima'];
+        $etapa = Etapas::daTurma((int) $oferta['turma_id']);
+        if ($etapa['forma_avaliacao'] === 'parecer') {
+            throw HttpException::regra("A etapa \"{$etapa['nome']}\" é avaliada por parecer descritivo, sem notas. Use os pareceres.", 'etapa_por_parecer');
+        }
+        // Conceito: a avaliação usa a escala da etapa (o valor de cada conceito já está nela).
+        $d['nota_maxima'] = $etapa['forma_avaliacao'] === 'conceito' ? (float) $etapa['nota_maxima'] : ($d['nota_maxima'] ?? (float) $etapa['nota_maxima']);
         $id = Db::table('avaliacoes')->insert($d + ['oferta_id' => $oferta['id'], 'created_at' => Db::agora()]);
         Auditoria::registrar('criar', 'avaliacao', $id, null, $d);
         return Response::criado(Saida::numeros(Saida::item(Db::table('avaliacoes')->find($id)), ...self::NUMEROS));
@@ -97,7 +108,7 @@ final class AvaliacaoController
         $avaliacao = Db::table('avaliacoes')->findOrFail($req->id(), 'Avaliação não encontrada.');
         $oferta = Acesso::ofertaParaLeitura((int) $avaliacao['oferta_id']);
         $alunos = Db::select(
-            "SELECT a.id AS aluno_id, a.nome, a.rm, n.valor, n.observacao
+            "SELECT a.id AS aluno_id, a.nome, a.rm, n.valor, n.conceito, n.observacao
                FROM alunos a
                LEFT JOIN notas n ON n.aluno_id = a.id AND n.avaliacao_id = ?
               WHERE a.escola_id = ?
@@ -110,6 +121,7 @@ final class AvaliacaoController
         }
         return Response::data([
             'avaliacao' => Saida::numeros(Saida::item($avaliacao), ...self::NUMEROS),
+            'regras' => Etapas::regras(Etapas::daTurma((int) $oferta['turma_id'])),
             'alunos' => $alunos,
         ]);
     }
@@ -124,20 +136,39 @@ final class AvaliacaoController
             'notas' => 'required|array|min:1|max:200',
             'notas.*.aluno_id' => 'required|int',
             'notas.*.valor' => 'nullable|numeric|min:0',
+            'notas.*.conceito' => 'nullable|string|max:5',
             'notas.*.observacao' => 'nullable|string|max:255',
         ]);
 
         $maxima = (float) $avaliacao['nota_maxima'];
+        $etapa = Etapas::daTurma((int) $oferta['turma_id']);
+        $porConceito = $etapa['forma_avaliacao'] === 'conceito';
         $permitidos = Diario::alunosDaTurma((int) $oferta['turma_id']);
         $erros = [];
-        foreach ($d['notas'] as $i => $n) {
+        foreach ($d['notas'] as $i => &$n) {
             if (!in_array($n['aluno_id'], $permitidos, true)) {
                 $erros["notas.{$i}.aluno_id"] = ['Aluno não está matriculado nesta turma.'];
             }
-            if (isset($n['valor']) && $n['valor'] > $maxima) {
-                $erros["notas.{$i}.valor"] = ["A nota máxima desta avaliação é {$maxima}."];
+            if ($porConceito) {
+                // Etapa por conceito: o professor manda o código; o valor sai da escala.
+                $n['conceito'] = isset($n['conceito']) ? mb_strtoupper(trim($n['conceito'])) : null;
+                $n['valor'] = null;
+                if ($n['conceito'] !== null && $n['conceito'] !== '') {
+                    $valor = Etapas::valorDe($n['conceito'], $etapa);
+                    if ($valor === null) {
+                        $erros["notas.{$i}.conceito"] = ['Conceito inválido. Use: ' . implode(', ', array_column(Etapas::conceitos($etapa), 'codigo')) . '.'];
+                    } else {
+                        $n['valor'] = $valor / (float) $etapa['nota_maxima'] * $maxima;
+                    }
+                }
+            } else {
+                $n['conceito'] = null;
+                if (isset($n['valor']) && $n['valor'] > $maxima) {
+                    $erros["notas.{$i}.valor"] = ["A nota máxima desta avaliação é {$maxima}."];
+                }
             }
         }
+        unset($n);
         if ($erros) {
             throw HttpException::invalido($erros);
         }
@@ -150,10 +181,10 @@ final class AvaliacaoController
                     continue;
                 }
                 Db::executar(
-                    'INSERT INTO notas (escola_id, avaliacao_id, aluno_id, valor, observacao, lancado_por, created_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?)
-                     ON DUPLICATE KEY UPDATE valor = VALUES(valor), observacao = VALUES(observacao), lancado_por = VALUES(lancado_por)',
-                    [Context::escolaId(), $avaliacao['id'], $n['aluno_id'], round($n['valor'], 2), $n['observacao'] ?? null, Context::usuarioId(), Db::agora()]
+                    'INSERT INTO notas (escola_id, avaliacao_id, aluno_id, valor, conceito, observacao, lancado_por, created_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                     ON DUPLICATE KEY UPDATE valor = VALUES(valor), conceito = VALUES(conceito), observacao = VALUES(observacao), lancado_por = VALUES(lancado_por)',
+                    [Context::escolaId(), $avaliacao['id'], $n['aluno_id'], round($n['valor'], 2), $n['conceito'], $n['observacao'] ?? null, Context::usuarioId(), Db::agora()]
                 );
                 $notificar[] = $n['aluno_id'];
             }

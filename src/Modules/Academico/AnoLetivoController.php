@@ -14,24 +14,21 @@ use Sam\Core\Validator;
 use Sam\Dominio\Boletim;
 
 /**
- * Ano letivo com as regras de avaliação (nota máxima, média e frequência
- * mínimas, janela de rematrícula) e seus períodos. Antes essas regras eram
- * valores fixos no código ou uma tabela "sistema" que nada lia.
+ * Ano letivo: calendário (períodos) e janela de rematrícula. As regras de
+ * avaliação ficam na etapa de cada turma (EtapaController).
  */
 final class AnoLetivoController
 {
-    private const NUMEROS = ['nota_maxima', 'media_aprovacao', 'frequencia_minima'];
-
     public function listar(Request $req): Response
     {
         $anos = Db::table('anos_letivos')->orderBy('ano', 'DESC')->get();
-        return Response::data(array_map(fn ($a) => Saida::numeros(Saida::item($a), ...self::NUMEROS), $anos));
+        return Response::data(array_map(fn ($a) => Saida::item($a), $anos));
     }
 
     public function mostrar(Request $req): Response
     {
         $ano = Db::table('anos_letivos')->findOrFail($req->id(), 'Ano letivo não encontrado.');
-        $ano = Saida::numeros(Saida::item($ano), ...self::NUMEROS);
+        $ano = Saida::item($ano);
         $ano['periodos'] = $this->listaPeriodos((int) $ano['id']);
         return Response::data($ano);
     }
@@ -43,9 +40,6 @@ final class AnoLetivoController
             'descricao' => 'nullable|string|max:100',
             'inicio' => 'required|date',
             'fim' => 'required|date',
-            'nota_maxima' => 'numeric|min:1|max:1000',
-            'media_aprovacao' => 'numeric|min:0|max:1000',
-            'frequencia_minima' => 'numeric|min:0|max:100',
             'rematricula_inicio' => 'nullable|date',
             'rematricula_fim' => 'nullable|date',
             'status' => 'in:planejamento,em_andamento',
@@ -53,7 +47,7 @@ final class AnoLetivoController
         ]);
         $divisao = $d['divisao'] ?? null;
         unset($d['divisao']);
-        $this->validarRegras($d + ['nota_maxima' => 10, 'media_aprovacao' => 6]);
+        $this->validarRegras($d);
         if (($d['status'] ?? '') === 'em_andamento') {
             $this->exigirNenhumEmAndamento();
         }
@@ -80,9 +74,6 @@ final class AnoLetivoController
             'descricao' => 'nullable|string|max:100',
             'inicio' => 'date',
             'fim' => 'date',
-            'nota_maxima' => 'numeric|min:1|max:1000',
-            'media_aprovacao' => 'numeric|min:0|max:1000',
-            'frequencia_minima' => 'numeric|min:0|max:100',
             'rematricula_inicio' => 'nullable|date',
             'rematricula_fim' => 'nullable|date',
             'status' => 'in:planejamento,em_andamento',
@@ -189,9 +180,6 @@ final class AnoLetivoController
         $erros = [];
         if (isset($d['inicio'], $d['fim']) && $d['inicio'] >= $d['fim']) {
             $erros['fim'][] = 'O fim deve ser depois do início.';
-        }
-        if ((float) $d['media_aprovacao'] > (float) $d['nota_maxima']) {
-            $erros['media_aprovacao'][] = 'A média de aprovação não pode ser maior que a nota máxima.';
         }
         $ri = $d['rematricula_inicio'] ?? null;
         $rf = $d['rematricula_fim'] ?? null;

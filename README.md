@@ -96,7 +96,7 @@ storage/                arquivos enviados e logs (fora da pasta pública)
 
 ## Banco de dados
 
-O banco tem **37 tabelas, 6 visões e 23 gatilhos**. A regra é: o que pode ser calculado não é gravado.
+O banco tem **39 tabelas (+ controle de migrações), 6 visões e 26 gatilhos**. A regra é: o que pode ser calculado não é gravado.
 
 ### Visões (cálculos que antes eram gravados ou refeitos em cada tela)
 
@@ -109,7 +109,15 @@ O banco tem **37 tabelas, 6 visões e 23 gatilhos**. A regra é: o que pode ser 
 | `vw_boletim` | uma linha por matrícula × disciplina: média, frequência, situação e risco |
 | `vw_alunos_em_risco` | alunos abaixo da média ou da frequência mínima |
 
-A média de aprovação, a nota máxima e a frequência mínima ficam no **ano letivo**. Antes havia média 5 numa tela e 7 em outra.
+As regras de avaliação ficam na **etapa de ensino** da turma. Antes havia média 5 numa tela e 7 em outra. Assim, infantil, fundamental e médio convivem na mesma escola e no mesmo ano letivo:
+
+| Forma | Etapa típica | Como funciona |
+|---|---|---|
+| `nota` | fundamental II, médio | notas numéricas, média ponderada, recuperação |
+| `conceito` | fundamental I | o professor lança A..E; a média usa o "valor" de cada conceito e volta a ser conceito pelo "mínimo" |
+| `parecer` | educação infantil | parecer descritivo por período (geral ou por disciplina); aprova só pela frequência (padrão de 60%) |
+
+Toda escola nova nasce com 4 etapas padrão, que a gestão ajusta em `/etapas`. As regras **congelam** (gatilho) quando o ano em curso já tem nota lançada ou período fechado.
 
 ### Gatilhos (regras que valem até para SQL direto no banco)
 
@@ -150,7 +158,8 @@ A média de aprovação, a nota máxima e a frequência mínima ficam no **ano l
 | Plataforma | `/plataforma/escolas` (superadmin: cria escola e convida diretor) |
 | Acadêmico | `/anos-letivos`, `/periodos/{id}/fechar`, `/cursos`, `/disciplinas`, `/turmas`, `/ofertas`, `/grade` |
 | Pessoas | `/usuarios`, `/alunos`, `/alunos/{id}/responsaveis`, `/matriculas` |
-| Diário | `/ofertas/{id}/aulas`, `/aulas/{id}/chamada`, `/ofertas/{id}/avaliacoes`, `/avaliacoes/{id}/notas` |
+| Etapas | `/etapas` (forma de avaliar, escala, conceitos) |
+| Diário | `/ofertas/{id}/aulas`, `/aulas/{id}/chamada`, `/ofertas/{id}/avaliacoes`, `/avaliacoes/{id}/notas`, `/turmas/{id}/pareceres` |
 | Resultados | `/boletim`, `/frequencia`, `/historico`, `/ofertas/{id}/mapa`, `/relatorios/...`, `/painel` |
 | Ensino | `/atividades`, `/atividades/{id}/entrega`, `/entregas/{id}/correcao`, `/ofertas/{id}/materiais` |
 | Comunicação | `/comunicados`, `/notificacoes`, `/conversas`, `/enquetes`, `/eventos` |

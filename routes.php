@@ -6,6 +6,7 @@ use Sam\Core\Router;
 use Sam\Modules\Academico\AnoLetivoController;
 use Sam\Modules\Academico\CursoController;
 use Sam\Modules\Academico\DisciplinaController;
+use Sam\Modules\Academico\EtapaController;
 use Sam\Modules\Academico\TurmaController;
 use Sam\Modules\Auth\AuthController;
 use Sam\Modules\Comunicacao\ChatController;
@@ -16,6 +17,7 @@ use Sam\Modules\Comunicacao\NotificacaoController;
 use Sam\Modules\Diario\AulaController;
 use Sam\Modules\Diario\AvaliacaoController;
 use Sam\Modules\Diario\BoletimController;
+use Sam\Modules\Diario\ParecerController;
 use Sam\Modules\Ensino\AtividadeController;
 use Sam\Modules\Ensino\MaterialController;
 use Sam\Modules\Escola\AuditoriaController;
@@ -105,6 +107,13 @@ return function (Router $r): void {
             $r->post('/periodos/{id}/fechar', [AnoLetivoController::class, 'fecharPeriodo'], [$GESTAO]);
             $r->post('/periodos/{id}/reabrir', [AnoLetivoController::class, 'reabrirPeriodo'], [$DIRETOR]);
 
+            // Etapas de ensino e formas de avaliar (nota, conceito, parecer)
+            $r->get('/etapas', [EtapaController::class, 'listar']);
+            $r->post('/etapas', [EtapaController::class, 'criar'], [$GESTAO]);
+            $r->get('/etapas/{id}', [EtapaController::class, 'mostrar']);
+            $r->patch('/etapas/{id}', [EtapaController::class, 'atualizar'], [$GESTAO]);
+            $r->delete('/etapas/{id}', [EtapaController::class, 'remover'], [$GESTAO]);
+
             // Cursos e matriz curricular
             $r->get('/cursos', [CursoController::class, 'listar']);
             $r->post('/cursos', [CursoController::class, 'criar'], [$GESTAO]);
@@ -183,6 +192,10 @@ return function (Router $r): void {
             $r->delete('/avaliacoes/{id}', [AvaliacaoController::class, 'remover'], [$DOCENTE]);
             $r->get('/avaliacoes/{id}/notas', [AvaliacaoController::class, 'notas'], [$EQUIPE_PROF]);
             $r->put('/avaliacoes/{id}/notas', [AvaliacaoController::class, 'lancarNotas'], [$DOCENTE]);
+
+            // Pareceres descritivos (por turma e período; por disciplina ou geral)
+            $r->get('/turmas/{id}/pareceres', [ParecerController::class, 'listar'], [$EQUIPE_PROF]);
+            $r->put('/turmas/{id}/pareceres', [ParecerController::class, 'salvar'], [$DOCENTE]);
 
             // Boletim, frequência, histórico e mapa da turma
             $r->get('/boletim', [BoletimController::class, 'boletim']);
